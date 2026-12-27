@@ -1,9 +1,9 @@
-# PulseAI Studio — Industry Data Science, Analytics & Multivariate Forecasting
+# Forecast AI — Industry Data Science, Analytics & Multivariate Forecasting
 
 An end-to-end, industry-grade analytics, machine learning, and time-series forecasting platform with **zero hardcoded databases**. Connect any SQL database or upload CSV/Excel files directly from the UI.
 
 ## Key Capabilities
-- **Dynamic Data Hub (No Hardcoded DBs)**:
+- **Dynamic Data Hub**:
   - Connect **PostgreSQL, MySQL, SQLite, DuckDB, SQL Server, or any Custom SQLAlchemy URI** directly from the UI, browse schemas/tables, preview rows, and execute read-only SQL queries.
   - Upload **CSV**, **Excel (`.xlsx` / `.xls` with multi-sheet selector)**, `.sqlite`, and `.duckdb` files.
   - Automatic schema profiling, datetime parsing, completeness & data quality scoring, and distribution histograms.
