@@ -539,7 +539,7 @@ def train_tabular_ml(
     for col in feature_cols:
         if pd.api.types.is_datetime64_any_dtype(work[col]):
             valid_dt = work[col].dropna()
-            default_val = valid_dt.median().strftime("%Y-%m-%d") if len(valid_dt) else "2025-06-01"
+            default_val = valid_dt.median().strftime("%Y-%m-%d") if len(valid_dt) else pd.Timestamp.utcnow().strftime("%Y-%m-%d")
             input_schema.append({"name": col, "type": "date", "default": default_val})
         elif pd.api.types.is_numeric_dtype(work[col]):
             valid_n = pd.to_numeric(work[col], errors="coerce").dropna()

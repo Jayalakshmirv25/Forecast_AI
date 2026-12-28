@@ -278,9 +278,17 @@ export interface OllamaModelInfo {
   size_gb: number | null;
 }
 
+export interface DynamicSuggestion {
+  title: string;
+  tag: string;
+  prompt: string;
+}
+
 export interface AssistantResponse {
   mode: string;
   answer: string;
+  theory?: string;
+  sql_used?: string;
   computed_summary?: string;
   chart: any;
   table: Record<string, any>[] | null;

@@ -210,14 +210,30 @@ export function App() {
             />
           )}
           {activeTab === 'overview' && hasData && (
-            <OverviewView dataset={activeDataset!} onNavigate={(tab) => setActiveTab(tab)} />
+            <OverviewView
+              key={`ov_${activeDataset!.dataset_id}`}
+              dataset={activeDataset!}
+              onNavigate={(tab) => setActiveTab(tab)}
+            />
           )}
-          {activeTab === 'cohort' && hasData && <CohortView dataset={activeDataset!} />}
-          {activeTab === 'trends' && hasData && <TrendsAnomaliesView dataset={activeDataset!} />}
-          {activeTab === 'segments' && hasData && <SegmentView dataset={activeDataset!} />}
-          {activeTab === 'relationships' && hasData && <RelationshipView dataset={activeDataset!} />}
-          {activeTab === 'forecast' && hasData && <ForecastPredictView dataset={activeDataset!} />}
-          {activeTab === 'assistant' && hasData && <AssistantView dataset={activeDataset!} />}
+          {activeTab === 'cohort' && hasData && (
+            <CohortView key={`coh_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
+          {activeTab === 'trends' && hasData && (
+            <TrendsAnomaliesView key={`tr_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
+          {activeTab === 'segments' && hasData && (
+            <SegmentView key={`seg_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
+          {activeTab === 'relationships' && hasData && (
+            <RelationshipView key={`rel_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
+          {activeTab === 'forecast' && hasData && (
+            <ForecastPredictView key={`fc_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
+          {activeTab === 'assistant' && hasData && (
+            <AssistantView key={`ai_${activeDataset!.dataset_id}`} dataset={activeDataset!} />
+          )}
         </main>
       </div>
     </div>

@@ -134,14 +134,22 @@ def infer_column_roles(df: pd.DataFrame) -> Dict[str, Any]:
             "stats": stats,
         })
 
-    # Smart recommendations for UI auto-selection
+    # Smart dynamic recommendations for UI auto-selection (prefer outcome KPIs by variance/name over cost/id-like metrics)
     entity_candidates = id_cols + [c for c in categorical_cols if df[c].nunique() > 5]
+
+    def _target_priority(col_name: str) -> tuple:
+        cl = col_name.lower()
+        is_outcome = any(k in cl for k in ["revenue", "sales", "profit", "mrr", "arr", "target", "amount", "price", "value", "score", "churn"])
+        std_val = float(pd.to_numeric(df[col_name], errors="coerce").std() or 0.0)
+        return (1 if is_outcome else 0, std_val)
+
+    ranked_numeric = sorted(numeric_cols, key=_target_priority, reverse=True)
     recommended = {
         "datetime_col": datetime_cols[0] if datetime_cols else None,
-        "target_col": numeric_cols[0] if numeric_cols else (categorical_cols[0] if categorical_cols else None),
+        "target_col": ranked_numeric[0] if ranked_numeric else (categorical_cols[0] if categorical_cols else None),
         "segment_col": categorical_cols[0] if categorical_cols else (boolean_cols[0] if boolean_cols else None),
         "entity_col": entity_candidates[0] if entity_candidates else None,
-        "multivariate_cols": numeric_cols[:min(4, len(numeric_cols))],
+        "multivariate_cols": ranked_numeric[:min(4, len(ranked_numeric))],
     }
 
     total_cells = int(df.shape[0] * max(df.shape[1], 1))

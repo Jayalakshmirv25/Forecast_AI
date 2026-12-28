@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   Check,
   Copy,
@@ -14,7 +15,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActiveDatasetPayload, AssistantResponse, OllamaModelInfo } from '../types';
+import type { ActiveDatasetPayload, AssistantResponse, DynamicSuggestion, OllamaModelInfo } from '../types';
 import { ErrorAlert, MarkdownText } from './UI';
 import { PlotlyChart } from './PlotlyChart';
 
@@ -26,42 +27,12 @@ interface ChatMessage {
   response?: AssistantResponse;
 }
 
-const STARTER_PROMPTS: { title: string; tag: string; prompt: string }[] = [
-  {
-    title: 'Executive Dataset Summary',
-    tag: 'Overview',
-    prompt: 'Summarize this dataset, data quality, and key KPIs.',
-  },
-  {
-    title: 'Anomaly & Trend Detection',
-    tag: 'Diagnostics',
-    prompt: 'Detect anomalies and structural trends over time.',
-  },
-  {
-    title: 'Segment Comparison & ANOVA',
-    tag: 'Segments',
-    prompt: 'Compare segments and check statistical significance.',
-  },
-  {
-    title: 'Top Performance Drivers',
-    tag: 'Drivers',
-    prompt: 'What are the top drivers of performance?',
-  },
-  {
-    title: 'Cohort Retention Matrix',
-    tag: 'Cohorts',
-    prompt: 'Evaluate monthly cohort retention.',
-  },
-  {
-    title: 'Joint Multivariate Forecast',
-    tag: 'Forecasting',
-    prompt: 'Forecast multiple variables together.',
-  },
-];
+const CHART_PALETTE = ['#2563EB', '#0D9488', '#7C3AED', '#D97706', '#E11D48'];
 
 export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dataset }) => {
   const profile = dataset.profile!;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [dynamicPrompts, setDynamicPrompts] = useState<DynamicSuggestion[]>([]);
   const [input, setInput] = useState('');
   const [queryMode, setQueryMode] = useState<'ai' | 'sql'>('ai');
   const [loading, setLoading] = useState(false);
@@ -69,7 +40,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
 
-  // Local System Ollama Model Discovery
+  // Local System Ollama Model Discovery (Ollama-only + Built-in Analytical Engine fallback)
   const [ollamaOnline, setOllamaOnline] = useState(false);
   const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>('__builtin__');
@@ -104,6 +75,19 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
   }, []);
 
   useEffect(() => {
+    let active = true;
+    api
+      .getAssistantSuggestions(dataset.dataset_id || undefined)
+      .then((res) => {
+        if (active) setDynamicPrompts(res.suggestions || []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [dataset.dataset_id]);
+
+  useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, loading]);
 
@@ -126,7 +110,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
 
     const llmConfig =
       selectedModel && selectedModel !== '__builtin__'
-        ? { provider: 'ollama', model: selectedModel, base_url: 'http://127.0.0.1:11434' }
+        ? { provider: 'ollama', model: selectedModel }
         : { provider: 'builtin' };
 
     try {
@@ -134,7 +118,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
         dataset_id: dataset.dataset_id || undefined,
         prompt: trimmed,
         llm_config: llmConfig,
-        history: nextHistory.slice(-6),
+        history: nextHistory.slice(-4),
       });
       setMessages((prev) => [
         ...prev,
@@ -164,16 +148,67 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
     if (chart.type === 'bar') {
       return (
         <PlotlyChart
-          height={270}
+          height={280}
           data={[{ type: 'bar', x: chart.x, y: chart.y, marker: { color: '#2563EB' } }]}
-          layout={{ title: { text: chart.title, font: { size: 12 } } }}
+          layout={{
+            title: { text: chart.title, font: { size: 12 } },
+            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
+            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
+          }}
+        />
+      );
+    }
+    if (chart.type === 'line') {
+      return (
+        <PlotlyChart
+          height={280}
+          data={[{ type: 'scatter', mode: 'lines+markers', x: chart.x, y: chart.y, line: { color: '#2563EB', width: 2.5 } }]}
+          layout={{
+            title: { text: chart.title, font: { size: 12 } },
+            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
+            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
+          }}
+        />
+      );
+    }
+    if (chart.type === 'scatter') {
+      return (
+        <PlotlyChart
+          height={280}
+          data={[{ type: 'scatter', mode: 'markers', x: chart.x, y: chart.y, marker: { color: '#0D9488', size: 7, opacity: 0.78 } }]}
+          layout={{
+            title: { text: chart.title, font: { size: 12 } },
+            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
+            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
+          }}
+        />
+      );
+    }
+    if (chart.type === 'multi_line' && Array.isArray(chart.traces)) {
+      return (
+        <PlotlyChart
+          height={300}
+          data={chart.traces.map((t: any, idx: number) => ({
+            type: 'scatter',
+            mode: t.dash === 'dash' ? 'lines+markers' : 'lines',
+            name: t.name,
+            x: t.dates,
+            y: t.values,
+            line: {
+              color: CHART_PALETTE[Math.floor(idx / 2) % CHART_PALETTE.length],
+              width: 2.2,
+              dash: t.dash === 'dash' ? 'dash' : 'solid',
+            },
+            marker: { size: 4 },
+          }))}
+          layout={{ title: { text: chart.title, font: { size: 12 } }, yaxis: { title: 'Standardized Z-Score' } }}
         />
       );
     }
     if (chart.type === 'retention_curve') {
       return (
         <PlotlyChart
-          height={270}
+          height={280}
           data={[
             {
               type: 'scatter',
@@ -181,16 +216,18 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
               x: chart.data.map((d: any) => `P${d.period}`),
               y: chart.data.map((d: any) => d.avg_retention_pct),
               line: { color: '#0D9488', width: 2.5 },
+              fill: 'tozeroy',
+              fillcolor: 'rgba(13, 148, 136, 0.1)',
             },
           ]}
-          layout={{ title: { text: chart.title, font: { size: 12 } }, yaxis: { title: 'Retention %' } }}
+          layout={{ title: { text: chart.title, font: { size: 12 } }, yaxis: { title: 'Retention %', range: [0, 105] } }}
         />
       );
     }
     if (chart.type === 'trend_anomaly') {
       return (
         <PlotlyChart
-          height={280}
+          height={290}
           data={[
             { type: 'scatter', mode: 'lines', name: 'Actual', x: chart.dates, y: chart.values, line: { color: '#2563EB' } },
             { type: 'scatter', mode: 'lines', name: 'Baseline', x: chart.dates, y: chart.rolling_mean, line: { color: '#64748B', dash: 'dot' } },
@@ -210,7 +247,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
     if (chart.type === 'forecast') {
       return (
         <PlotlyChart
-          height={280}
+          height={290}
           data={[
             { type: 'scatter', mode: 'lines', name: 'History', x: chart.hist_dates, y: chart.hist_values, line: { color: '#2563EB' } },
             { type: 'scatter', mode: 'lines+markers', name: 'Forecast', x: chart.fc_dates, y: chart.fc_values, line: { color: '#059669', width: 2.5 } },
@@ -277,18 +314,18 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-blue-600">
                 <Sparkles className="h-4 w-4" />
-                <span>AI Data Scientist Ready</span>
+                <span>Dynamic AI Insight &amp; Theory Engine</span>
               </div>
               <h3 className="mt-2 font-display text-lg font-bold text-slate-900">
-                Ask anything about {dataset.name}
+                Ask for insights on {dataset.name}
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                Grounded in verified pandas, SciPy, scikit-learn, and DuckDB computations
-                {selectedModel !== '__builtin__' ? ` — synthesized by local Ollama (${selectedModel})` : ''}.
+                Every question dynamically extracts verified statistics from your dataset, renders an interactive chart, and explains the underlying statistical/ML theory
+                {selectedModel !== '__builtin__' ? ` using local Ollama (${selectedModel})` : ''}.
               </p>
 
               <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                {STARTER_PROMPTS.map((sp) => (
+                {dynamicPrompts.map((sp) => (
                   <button
                     key={sp.title}
                     onClick={() => sendPrompt(sp.prompt)}
@@ -315,7 +352,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
                 )}
 
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-3.5 text-sm ${
+                  className={`max-w-[88%] rounded-2xl px-4 py-3.5 text-sm ${
                     m.role === 'user'
                       ? 'bg-blue-600 text-white shadow-xs'
                       : 'w-full border border-slate-200 bg-white text-slate-800 shadow-2xs'
@@ -326,7 +363,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-slate-800">
                           {m.response?.llm_enhanced
-                            ? `${m.response.llm_provider?.toUpperCase()} · ${m.response.llm_model}`
+                            ? `Ollama · ${m.response.llm_model}`
                             : 'Forecast AI Engine'}
                         </span>
                         <span className="text-slate-400">· {m.timestamp}</span>
@@ -354,8 +391,27 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
                     </div>
                   )}
 
+                  {/* Statistical / Data Science Theory Card */}
+                  {m.response?.theory && (
+                    <div className="mt-3 rounded-xl border border-indigo-200/80 bg-indigo-50/60 p-3.5 text-xs leading-relaxed text-slate-700">
+                      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-indigo-700">
+                        <BookOpen className="h-3.5 w-3.5" />
+                        <span>Theory &amp; Methodology</span>
+                      </div>
+                      <MarkdownText content={m.response.theory} />
+                    </div>
+                  )}
+
+                  {/* Generated / Executed SQL Badge */}
+                  {m.response?.sql_used && (
+                    <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-700">
+                      <span className="mr-2 font-bold text-blue-700">SQL:</span>
+                      {m.response.sql_used}
+                    </div>
+                  )}
+
                   {m.response?.llm_enhanced && m.response.computed_summary && (
-                    <div className="mt-3">
+                    <div className="mt-2.5">
                       <button
                         onClick={() =>
                           setExpandedEvidence((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
@@ -446,8 +502,8 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
                   <Bot className="h-4 w-4 animate-pulse" />
                 </div>
                 <div className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-medium text-slate-600 shadow-2xs">
-                  Running verified analytics
-                  {selectedModel !== '__builtin__' ? ` & synthesizing with ${selectedModel}` : ''}...
+                  Extracting insights, generating chart &amp; theory
+                  {selectedModel !== '__builtin__' ? ` via Ollama (${selectedModel})` : ''}...
                 </div>
               </div>
             )}
@@ -488,7 +544,7 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
                 DuckDB SQL
               </button>
             </div>
-            <span className="hidden text-slate-400 sm:inline">Enter to send · Shift+Enter for new line</span>
+            <span className="hidden text-slate-400 sm:inline">Enter to send · Ollama local LLM</span>
           </div>
 
           <form
@@ -502,8 +558,8 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
               type="text"
               placeholder={
                 queryMode === 'sql'
-                  ? 'Write DuckDB SQL against table `data` (e.g. SELECT segment, AVG(revenue) FROM data GROUP BY segment)...'
-                  : 'Ask an analytical question about trends, anomalies, drivers, cohorts, or forecasts...'
+                  ? 'Write DuckDB SQL against table `data`...'
+                  : `Ask for insights, theory & charts on ${dataset.name}...`
               }
               value={input}
               onChange={(e) => setInput(e.target.value)}

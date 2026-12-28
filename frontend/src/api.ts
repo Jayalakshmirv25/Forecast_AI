@@ -218,13 +218,18 @@ export const api = {
       }[];
     }>(`/api/analytics/ai-brief${datasetId ? `?dataset_id=${encodeURIComponent(datasetId)}` : ''}`),
 
-  getOllamaModels: (baseUrl = 'http://127.0.0.1:11434') =>
+  getOllamaModels: () =>
     requestJson<{
       available: boolean;
       base_url: string;
       models: import('./types').OllamaModelInfo[];
       error?: string;
-    }>(`/api/assistant/ollama-models?base_url=${encodeURIComponent(baseUrl)}`),
+    }>('/api/assistant/ollama-models'),
+
+  getAssistantSuggestions: (datasetId?: string) =>
+    requestJson<{
+      suggestions: import('./types').DynamicSuggestion[];
+    }>(`/api/assistant/suggestions${datasetId ? `?dataset_id=${encodeURIComponent(datasetId)}` : ''}`),
 
   askAssistant: (payload: {
     dataset_id?: string;

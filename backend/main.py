@@ -13,13 +13,19 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from backend.config import settings
 from backend.services.analytics import (
     compute_cohort_evaluation,
     compute_relationship_performance,
     compute_segment_comparison,
     compute_trends_and_anomalies,
 )
-from backend.services.assistant import generate_ai_executive_brief, list_ollama_models, run_ai_assistant
+from backend.services.assistant import (
+    generate_ai_executive_brief,
+    generate_dynamic_suggestions,
+    list_ollama_models,
+    run_ai_assistant,
+)
 from backend.services.connector import (
     generate_optional_demo_dataset,
     inspect_excel_sheets,
@@ -37,13 +43,13 @@ from backend.services.modeling import (
 from backend.state import sanitize_for_json, store
 
 app = FastAPI(
-    title="Forecast AI — Enterprise Data Science & Multivariate Forecasting",
-    version="1.0.0",
+    title=settings.app_title,
+    version=settings.app_version,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -403,8 +409,17 @@ def api_ai_brief(dataset_id: Optional[str] = None) -> Dict[str, Any]:
 
 
 @app.get("/api/assistant/ollama-models")
-async def api_ollama_models(base_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+async def api_ollama_models(base_url: Optional[str] = None) -> Dict[str, Any]:
     return await list_ollama_models(base_url=base_url)
+
+
+@app.get("/api/assistant/suggestions")
+def api_assistant_suggestions(dataset_id: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(dataset_id)
+        return {"suggestions": generate_dynamic_suggestions(entry)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/assistant/chat")

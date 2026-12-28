@@ -10,6 +10,7 @@ from sklearn.feature_selection import mutual_info_regression, mutual_info_classi
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
+from backend.config import settings
 from backend.state import sanitize_for_json
 
 
@@ -62,7 +63,7 @@ def compute_cohort_evaluation(
     active_counts = work.groupby(["cohort_period", "period_index"])[entity_col].nunique().unstack(fill_value=0)
 
     # Cap max columns at 24 periods for readable matrix while keeping summary stats
-    all_periods = sorted(active_counts.columns.tolist())[:24]
+    all_periods = sorted(active_counts.columns.tolist())[: settings.max_cohort_periods]
     active_counts = active_counts[all_periods]
     retention_pct = active_counts.div(cohort_sizes, axis=0) * 100.0
 
@@ -306,7 +307,7 @@ def compute_segment_comparison(
     work = df.copy()
     work[segment_col] = work[segment_col].fillna("Missing").astype(str)
     # Limit to top 15 segments by count so charts remain crisp
-    top_segs = work[segment_col].value_counts().head(15).index.tolist()
+    top_segs = work[segment_col].value_counts().head(settings.max_segment_categories).index.tolist()
     work = work[work[segment_col].isin(top_segs)]
 
     primary_metric = valid_metrics[0]
@@ -373,8 +374,8 @@ def compute_segment_comparison(
     distributions = {}
     for seg in top_segs[:10]:
         vals = pd.to_numeric(work[work[segment_col] == seg][primary_metric], errors="coerce").dropna()
-        if len(vals) > 300:
-            vals = vals.sample(300, random_state=42)
+        if len(vals) > settings.max_boxplot_points:
+            vals = vals.sample(settings.max_boxplot_points, random_state=42)
         distributions[seg] = vals.tolist()
 
     # Optional secondary breakdown heatmap / grouped bars
@@ -486,8 +487,8 @@ def compute_relationship_performance(
 
     scatter_cols = [sx, sy] + ([color_col] if color_col and color_col in df.columns and color_col not in (sx, sy) else [])
     sc_df = df[scatter_cols].dropna(subset=[sx, sy]).copy()
-    if len(sc_df) > 1200:
-        sc_df = sc_df.sample(1200, random_state=42)
+    if len(sc_df) > settings.max_scatter_points:
+        sc_df = sc_df.sample(settings.max_scatter_points, random_state=42)
 
     x_vals = pd.to_numeric(sc_df[sx], errors="coerce").values
     y_vals = pd.to_numeric(sc_df[sy], errors="coerce").values
@@ -520,8 +521,8 @@ def compute_relationship_performance(
         feat_cols = [c for c in numeric_cols if c != chosen_target]
         if feat_cols:
             drv_df = df[feat_cols + [chosen_target]].dropna()
-            if len(drv_df) > 3000:
-                drv_df = drv_df.sample(3000, random_state=42)
+            if len(drv_df) > settings.max_driver_sample:
+                drv_df = drv_df.sample(settings.max_driver_sample, random_state=42)
             if len(drv_df) >= 15:
                 X = drv_df[feat_cols].values.astype(float)
                 y = drv_df[chosen_target].values

@@ -12,11 +12,11 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine, inspect, text
 
+from backend.config import settings
 from backend.services.profiler import auto_parse_datetimes, infer_column_roles
 from backend.state import DatasetEntry, new_id, sanitize_for_json, store
 
-UPLOAD_DIR = Path("workspace_uploads")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = settings.upload_dir
 
 
 def build_sqlalchemy_url(config: Dict[str, Any]) -> str:
@@ -43,7 +43,9 @@ def build_sqlalchemy_url(config: Dict[str, Any]) -> str:
         normalized = Path(file_path).as_posix()
         return f"duckdb:///{normalized}"
 
-    host = (config.get("host") or "localhost").strip()
+    host = (config.get("host") or "").strip()
+    if not host:
+        raise ValueError("Database host is required.")
     database = (config.get("database") or "").strip()
     username = quote_plus((config.get("username") or "").strip())
     password = quote_plus((config.get("password") or "").strip())
@@ -127,7 +129,13 @@ def test_and_list_tables(config: Dict[str, Any]) -> Dict[str, Any]:
         if sqlite_path != ":memory:" and not os.path.exists(sqlite_path):
             raise FileNotFoundError(f"SQLite file not found: '{sqlite_path}'")
 
-    engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 8} if "postgresql" in url or "mysql" in url else {})
+    engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": settings.default_db_connect_timeout}
+        if "postgresql" in url or "mysql" in url
+        else {},
+    )
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
@@ -231,7 +239,7 @@ def register_dataframe(df: pd.DataFrame, name: str, source_type: str, source_det
         profile=profile,
     )
     store.add_dataset(entry)
-    preview = df.head(50).to_dict(orient="records")
+    preview = df.head(settings.preview_rows).to_dict(orient="records")
     return sanitize_for_json({
         "dataset_id": ds_id,
         "name": name,
