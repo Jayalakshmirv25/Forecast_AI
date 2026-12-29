@@ -90,6 +90,166 @@ export interface DBTableInfo {
   row_count: number | null;
 }
 
+export interface CohortSchemaInspect {
+  all_columns: string[];
+  candidates: {
+    date: string[];
+    entity: string[];
+    cohort: string[];
+    dimension: string[];
+    value: string[];
+    status: string[];
+  };
+  recommended: {
+    date_col: string;
+    entity_col: string;
+    cohort_col: string;
+    dimension_col: string;
+    value_col: string;
+    status_col: string;
+    positive_value: string;
+    lsl_col: string;
+    usl_col: string;
+    lsl: number | null;
+    usl: number | null;
+    unit_col: string;
+  };
+  status_values: Record<string, string[]>;
+  filter_facets: Record<string, string[]>;
+  date_bounds: { min: string; max: string } | null;
+}
+
+export interface DynamicCohortResult {
+  config: {
+    cohort_display_name: string;
+    dimension_col: string | null;
+    value_col: string | null;
+    status_col: string | null;
+    positive_value: string | null;
+    date_col: string | null;
+    entity_col: string | null;
+    period: string;
+    has_status: boolean;
+    has_spec_limits: boolean;
+  };
+  data_quality: {
+    raw_rows: number;
+    filtered_rows: number;
+    invalid_dates_coerced: number;
+    invalid_values_coerced: number;
+    duplicates_removed: number;
+    unit_warning: string | null;
+    distinct_units: string[];
+  };
+  kpis: {
+    total_records: number;
+    unique_cohorts: number;
+    unique_entities: number | null;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    passed_count: number | null;
+    failed_count: number | null;
+    pass_rate_delta_pct: number | null;
+    avg_value: number | null;
+    median_value: number | null;
+    std_value: number | null;
+    total_value: number | null;
+    value_growth_pct: number | null;
+    oos_count: number | null;
+    oos_pct: number | null;
+    avg_period_1_retention: number | null;
+  };
+  dimension_performance: {
+    dimension: string;
+    count: number;
+    share_pct: number;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    avg_value: number | null;
+    median_value: number | null;
+    std_value: number | null;
+    oos_count: number | null;
+  }[];
+  trend_series: {
+    period: string;
+    count: number;
+    unique_entities: number | null;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    avg_value: number | null;
+    sum_value: number | null;
+    is_anomaly: boolean;
+  }[];
+  cohort_matrix: {
+    cohort: string;
+    total_count: number;
+    share_pct: number;
+    unique_entities: number | null;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    passed_count: number | null;
+    failed_count: number | null;
+    avg_value: number | null;
+    median_value: number | null;
+    std_value: number | null;
+    min_value: number | null;
+    max_value: number | null;
+    oos_count: number | null;
+    oos_pct: number | null;
+    growth_pct: number | null;
+  }[];
+  survival_matrix: {
+    cohorts: string[];
+    cohort_sizes: number[];
+    periods: number[];
+    matrix: (number | null)[][];
+    counts_matrix: (number | null)[][];
+    avg_retention_curve: { period: number; avg_retention_pct: number | null }[];
+    avg_period_1_retention: number | null;
+  } | null;
+  distribution_donut: {
+    mode: string;
+    center_value: string;
+    center_label: string;
+    slices: { label: string; count: number; color: string }[];
+  };
+  capability: {
+    value_col: string;
+    histogram: { counts: number[]; edges: number[] };
+    lsl: number | null;
+    usl: number | null;
+    cp: number | null;
+    cpk: number | null;
+    rating: string;
+    mean: number;
+    median: number;
+    std: number;
+    skew: number;
+  } | null;
+  top_contributors: {
+    dimension: string;
+    label: string;
+    value_key: string;
+    count: number;
+    metric_label: string;
+    score: number;
+    deviation_pct?: number;
+    is_cohort: boolean;
+  }[];
+  statistics: {
+    chi2_p_value: number | null;
+    anova_p_value: number | null;
+  };
+  insights: { severity: 'info' | 'warning' | 'alert' | 'success'; text: string }[];
+  drilldown: {
+    cohort: string;
+    summary: Record<string, any> | null;
+    trend: { period: string; count: number; pass_rate_pct: number | null; avg_value: number | null }[];
+    records: Record<string, any>[];
+    columns: string[];
+  } | null;
+}
+
 export interface CohortResult {
   cohorts: string[];
   cohort_sizes: number[];
@@ -106,6 +266,121 @@ export interface CohortResult {
     worst_cohort: string | null;
   };
   insights: string[];
+}
+
+export interface TrendSchemaInspect {
+  all_columns: string[];
+  candidates: {
+    date: string[];
+    numeric: string[];
+    category: string[];
+    entity: string[];
+    status: string[];
+  };
+  metric_options: { id: string; label: string; kind: 'rate' | 'numeric' | 'count' }[];
+  recommended: {
+    date_col: string;
+    metric: string;
+    category_col: string;
+    secondary_col: string;
+    entity_col: string;
+    status_col: string;
+    positive_value: string;
+    unit_col: string;
+  };
+  status_values: Record<string, string[]>;
+  filter_facets: Record<string, string[]>;
+  date_bounds: { min: string; max: string; span_days: number } | null;
+}
+
+export interface DynamicTrendResult {
+  config: {
+    date_col: string;
+    metric: string;
+    primary_label: string;
+    secondary_label: string | null;
+    is_rate_metric: boolean;
+    granularity: string;
+    algorithm: string;
+    sensitivity_pct: number;
+    threshold_used: number;
+    category_col: string | null;
+    secondary_col: string | null;
+    has_status: boolean;
+  };
+  data_quality: {
+    raw_rows: number;
+    filtered_rows: number;
+    invalid_dates_coerced: number;
+    invalid_values_coerced: number;
+    duplicates_removed: number;
+    data_health_pct: number;
+    data_health_label: string;
+    unit_warning: string | null;
+  };
+  kpis: {
+    total_observations: number;
+    periods_evaluated: number;
+    anomalies_detected: number;
+    anomaly_rate_pct: number;
+    anomaly_rate_delta: number;
+    trend_direction: 'Increasing' | 'Decreasing' | 'Seasonal' | 'Stable';
+    growth_pct: number;
+    latest_delta: number;
+    r_squared: number;
+    seasonal_strength: number;
+    data_health_pct: number;
+    data_health_label: string;
+  };
+  series: {
+    dates: string[];
+    periods: string[];
+    values: number[];
+    secondary_values: number[] | null;
+    counts: number[];
+    rolling_mean: number[];
+    trend_line: number[];
+    lower_band: number[];
+    upper_band: number[];
+    is_anomaly: boolean[];
+  };
+  decomposition: {
+    mode: string;
+    available: boolean;
+    period_used?: number;
+    fallback_note?: string | null;
+    observed: number[];
+    trend: number[];
+    seasonal: number[];
+    residual: number[];
+    seasonal_strength: number;
+  };
+  anomalies: {
+    index: number;
+    date: string;
+    period: string;
+    metric: string;
+    value: number;
+    expected: number;
+    expected_low: number;
+    expected_high: number;
+    expected_range: string;
+    score: number;
+    direction: string;
+    deviation_pct: number;
+    severity: 'Critical' | 'High' | 'Medium' | 'Low';
+  }[];
+  severity_distribution: { severity: string; count: number; pct: number }[];
+  category_analysis: {
+    category: string;
+    count: number;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    avg_value: number | null;
+    sum_value: number | null;
+  }[];
+  insights: string[];
+  recommended_actions: string[];
 }
 
 export interface TrendAnomalyResult {
@@ -139,6 +414,153 @@ export interface TrendAnomalyResult {
     anomaly_count: number;
   };
   insights: string[];
+}
+
+export interface SegmentRelationshipSchemaInspect {
+  all_columns: string[];
+  candidates: {
+    segment: string[];
+    numeric: string[];
+    date: string[];
+    entity: string[];
+    status: string[];
+  };
+  recommended: {
+    segment_col: string;
+    secondary_col: string;
+    metric_col: string;
+    date_col: string;
+    entity_col: string;
+    status_col: string;
+    positive_value: string;
+    unit_col: string;
+    x_col: string;
+    y_col: string;
+  };
+  status_values: Record<string, string[]>;
+  filter_facets: Record<string, string[]>;
+  date_bounds: { min: string; max: string; span_days: number } | null;
+}
+
+export interface UnifiedSegmentRelationshipResult {
+  config: {
+    segment_col: string;
+    secondary_col: string | null;
+    metric_col: string | null;
+    date_col: string | null;
+    status_col: string | null;
+    positive_value: string | null;
+    resolved_mode: string;
+    mode_label: string;
+    is_pct: boolean;
+    has_status: boolean;
+    corr_method: string;
+    granularity: string;
+  };
+  data_quality: {
+    raw_rows: number;
+    filtered_rows: number;
+    invalid_dates_coerced: number;
+    invalid_values_coerced: number;
+    duplicates_removed: number;
+    data_health_pct: number;
+    data_health_label: string;
+    unit_warning: string | null;
+  };
+  kpis: {
+    total_segments: number;
+    total_records: number;
+    best_segment: string;
+    best_segment_value: number;
+    worst_segment: string;
+    worst_segment_value: number;
+    strongest_correlation: number | null;
+    strongest_pair_label: string | null;
+    data_health_pct: number;
+    data_health_label: string;
+  };
+  segment_comparison: {
+    segment: string;
+    count: number;
+    share_pct: number;
+    unique_entities: number | null;
+    pass_rate_pct: number | null;
+    fail_rate_pct: number | null;
+    passed_count: number | null;
+    failed_count: number | null;
+    avg_value: number | null;
+    sum_value: number | null;
+    median_value: number | null;
+    std_value: number | null;
+    ci95_half: number | null;
+    value_share_pct: number | null;
+    growth_pct: number | null;
+    primary_score: number;
+  }[];
+  top_segments: any[];
+  bottom_segments: any[];
+  distributions: Record<string, number[]>;
+  cross_tab: { rows: string[]; cols: string[]; values: number[][] } | null;
+  relationships: {
+    available: boolean;
+    method: string;
+    columns: string[];
+    correlation_matrix: number[][];
+    top_pairs: {
+      var_a: string;
+      var_b: string;
+      correlation: number;
+      abs_correlation: number;
+      p_value: number | null;
+      is_trivial?: boolean;
+    }[];
+    scatter: {
+      x_col: string;
+      y_col: string;
+      note: string | null;
+      x: number[];
+      y: number[];
+      segment: string[];
+      regression: {
+        x_line: number[];
+        y_line: number[];
+        slope: number;
+        intercept: number;
+        r_squared: number;
+        r: number;
+        p_value: number;
+      };
+    } | null;
+    drivers: {
+      feature: string;
+      rf_importance: number;
+      mutual_info_pct: number;
+      linear_beta: number;
+      correlation: number;
+    }[];
+  };
+  segment_trends: {
+    periods: string[];
+    series: { segment: string; values: (number | null)[] }[];
+  } | null;
+  distribution_donut: {
+    center_value: string;
+    center_label: string;
+    slices: { segment: string; count: number; share_pct: number; color: string }[];
+  };
+  statistics: {
+    chi2_p_value: number | null;
+    anova_p_value: number | null;
+    kruskal_p_value: number | null;
+  };
+  insights: string[];
+  recommended_actions: string[];
+  drilldown: {
+    segment: string;
+    summary: Record<string, any> | null;
+    records: Record<string, any>[];
+    columns: string[];
+  } | null;
 }
 
 export interface SegmentResult {
@@ -284,17 +706,24 @@ export interface DynamicSuggestion {
   prompt: string;
 }
 
+export interface AssistantKPI {
+  label: string;
+  value: number | string;
+  formatted: string;
+  delta_pct?: number | null;
+  delta_label?: string | null;
+}
+
 export interface AssistantResponse {
   mode: string;
   answer: string;
-  theory?: string;
-  sql_used?: string;
-  computed_summary?: string;
+  kpi?: AssistantKPI | null;
   chart: any;
   table: Record<string, any>[] | null;
   suggestions: string[];
   llm_enhanced?: boolean;
   llm_provider?: string;
   llm_model?: string;
+  llm_error?: boolean;
   llm_warning?: string;
 }

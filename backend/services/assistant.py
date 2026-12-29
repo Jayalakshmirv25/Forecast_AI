@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import duckdb
 import httpx
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from backend.config import settings
 from backend.services.analytics import (
@@ -20,123 +20,80 @@ from backend.services.modeling import forecast_multivariate, forecast_univariate
 from backend.state import DatasetEntry, sanitize_for_json
 
 
-def _try_run_duckdb_sql(df: pd.DataFrame, sql: str) -> Optional[pd.DataFrame]:
-    """Run read-only analytical SQL directly against the active dataset DataFrame via DuckDB."""
-    q = sql.strip().rstrip(";")
-    first = q.split()[0].lower() if q else ""
-    if first not in ("select", "with"):
+def _resolve_col(candidate: Optional[str], columns: List[str]) -> Optional[str]:
+    """Case-insensitive, whitespace/underscore-tolerant column resolver."""
+    if not candidate:
         return None
-    con = duckdb.connect(":memory:")
+    cand = str(candidate).strip()
+    if cand in columns:
+        return cand
+    c_low = cand.lower()
+    for col in columns:
+        if col.lower() == c_low:
+            return col
+    c_norm = re.sub(r"[\s_\-]+", "", c_low)
+    for col in columns:
+        if re.sub(r"[\s_\-]+", "", col.lower()) == c_norm:
+            return col
+    return None
+
+
+def _fmt_number(val: Any, col_name: str = "") -> str:
+    if val is None or (isinstance(val, float) and (np.isnan(val) or np.isinf(val))):
+        return "N/A"
     try:
-        con.register("data", df)
-        con.register("dataset", df)
-        return con.execute(q).fetchdf()
-    finally:
-        con.close()
+        v = float(val)
+    except Exception:
+        return str(val)
+    name_low = col_name.lower()
+    is_pct = any(k in name_low for k in ["rate", "pct", "percent", "ratio", "margin", "yield", "accuracy"])
+    is_curr = any(k in name_low for k in ["revenue", "sales", "price", "cost", "profit", "ltv", "arr", "mrr", "amount", "spend", "budget"])
+    if is_pct:
+        return f"{v:,.1f}%"
+    if is_curr:
+        if abs(v) >= 1_000_000:
+            return f"${v:,.0f}"
+        return f"${v:,.2f}" if abs(v) < 1000 else f"${v:,.0f}"
+    if abs(v - round(v)) < 1e-6:
+        return f"{int(round(v)):,}"
+    return f"{v:,.2f}"
 
 
-def _build_dataset_context_summary(entry: DatasetEntry) -> str:
+def _build_dataset_context(entry: DatasetEntry) -> str:
+    """Build a compact, accurate schema + summary + sample snapshot for Ollama."""
     prof = entry.profile
     roles = prof["roles"]
     lines = [
-        f"Dataset Name: {entry.name} ({prof['rows']} rows x {prof['columns']} columns, quality score {prof['quality_score']}/100)",
-        f"Table name for DuckDB SQL: data",
+        f"Dataset: {entry.name} ({prof['rows']} rows x {prof['columns']} cols, quality={prof['quality_score']}/100, completeness={prof['completeness_pct']}%, duplicates={prof['duplicate_rows']})",
         f"Datetime columns: {roles['datetime']}",
         f"Numeric columns: {roles['numeric']}",
         f"Categorical columns: {roles['categorical']}",
         f"ID columns: {roles['id']}",
-        "Column stats:",
+        "Column details:",
     ]
     for c in prof["column_details"]:
         st = c.get("stats", {})
         if c["role"] == "numeric" and "mean" in st:
             lines.append(
-                f"  - {c['name']} (numeric, dtype={c['dtype']}, missing={c['missing_pct']}%): "
-                f"mean={st['mean']:.2f}, std={st['std']:.2f}, min={st['min']:.2f}, max={st['max']:.2f}, sum={st['sum']:.2f}"
+                f"  - {c['name']} (numeric, missing={c['missing_pct']}%): "
+                f"min={st['min']:.2f}, max={st['max']:.2f}, mean={st['mean']:.2f}, median={st['median']:.2f}, sum={st['sum']:.2f}"
             )
         elif c["role"] in ("categorical", "boolean") and "top_values" in st:
-            tops = ", ".join(f"{t['value']}({t['count']})" for t in st["top_values"][:5])
-            lines.append(f"  - {c['name']} ({c['role']}, {c['unique_count']} unique): top=[{tops}]")
+            tops = ", ".join(f"{t['value']}({t['count']})" for t in st["top_values"][:6])
+            lines.append(f"  - {c['name']} ({c['role']}, {c['unique_count']} unique): [{tops}]")
         elif c["role"] == "datetime" and "min" in st:
             lines.append(f"  - {c['name']} (datetime): {st['min'][:10]} to {st['max'][:10]} ({st['span_days']} days)")
         else:
             lines.append(f"  - {c['name']} ({c['role']}, {c['unique_count']} unique)")
+
+    # Include 3 real sample rows for format awareness
+    sample_rows = sanitize_for_json(entry.df.head(3).to_dict(orient="records"))
+    lines.append(f"Sample rows: {json.dumps(sample_rows)}")
     return "\n".join(lines)
 
 
-def _match_columns_in_query(query_lower: str, columns: List[str]) -> List[str]:
-    """Return all columns explicitly mentioned in the user query (ordered by appearance/specificity)."""
-    found: List[str] = []
-    for col in sorted(columns, key=len, reverse=True):
-        c_low = col.lower()
-        if c_low in query_lower or c_low.replace("_", " ") in query_lower:
-            if col not in found:
-                found.append(col)
-    return found
-
-
-def _parse_horizon(query_lower: str, default_h: int = 14) -> int:
-    m = re.search(r"\b(\d{1,3})\s*(day|days|week|weeks|month|months|period|periods|step|steps)\b", query_lower)
-    if m:
-        return max(2, min(90, int(m.group(1))))
-    return default_h
-
-
-def _parse_granularity(query_lower: str) -> str:
-    if any(w in query_lower for w in ["monthly", "per month", "by month", "month"]):
-        return "M"
-    if any(w in query_lower for w in ["weekly", "per week", "by week", "week"]):
-        return "W"
-    if any(w in query_lower for w in ["hourly", "per hour", "hour"]):
-        return "H"
-    return "D"
-
-
-def _auto_chart_from_dataframe(res_df: pd.DataFrame, title: str = "Query Visualization") -> Optional[Dict[str, Any]]:
-    """Dynamically build an appropriate Plotly chart payload from any SQL/DataFrame result."""
-    if res_df is None or res_df.empty or len(res_df.columns) < 2:
-        return None
-    df_c = res_df.head(40).copy()
-    dt_cols = [c for c in df_c.columns if pd.api.types.is_datetime64_any_dtype(df_c[c])]
-    num_cols = [c for c in df_c.columns if pd.api.types.is_numeric_dtype(df_c[c])]
-    cat_cols = [c for c in df_c.columns if c not in dt_cols and c not in num_cols]
-
-    if dt_cols and num_cols:
-        x_col = dt_cols[0]
-        y_col = num_cols[0]
-        return {
-            "type": "line",
-            "title": f"{y_col} over {x_col}",
-            "x_label": x_col,
-            "y_label": y_col,
-            "x": [pd.Timestamp(v).isoformat() if not pd.isna(v) else "" for v in df_c[x_col]],
-            "y": pd.to_numeric(df_c[y_col], errors="coerce").fillna(0).tolist(),
-        }
-    if cat_cols and num_cols:
-        x_col = cat_cols[0]
-        y_col = num_cols[0]
-        return {
-            "type": "bar",
-            "title": f"{y_col} by {x_col}",
-            "x_label": x_col,
-            "y_label": y_col,
-            "x": df_c[x_col].astype(str).tolist(),
-            "y": pd.to_numeric(df_c[y_col], errors="coerce").fillna(0).tolist(),
-        }
-    if len(num_cols) >= 2:
-        return {
-            "type": "scatter",
-            "title": f"{num_cols[0]} vs {num_cols[1]}",
-            "x_label": num_cols[0],
-            "y_label": num_cols[1],
-            "x": pd.to_numeric(df_c[num_cols[0]], errors="coerce").fillna(0).tolist(),
-            "y": pd.to_numeric(df_c[num_cols[1]], errors="coerce").fillna(0).tolist(),
-        }
-    return None
-
-
 def generate_dynamic_suggestions(entry: DatasetEntry) -> List[Dict[str, str]]:
-    """Dynamically synthesize analytical starter prompts tailored to the active dataset's actual columns."""
+    """Dynamically synthesize starter prompts tailored to the active dataset's actual columns."""
     prof = entry.profile
     roles = prof["roles"]
     rec = prof["recommended"]
@@ -150,519 +107,766 @@ def generate_dynamic_suggestions(entry: DatasetEntry) -> List[Dict[str, str]]:
     seg = rec.get("segment_col") or (cat_cols[0] if cat_cols else None)
     dt = rec.get("datetime_col") or (dt_cols[0] if dt_cols else None)
 
-    prompts: List[Dict[str, str]] = [
-        {
-            "title": f"Executive Profile: {entry.name}",
-            "tag": "Overview",
-            "prompt": f"Extract key statistical insights, data quality, and distribution theory for {entry.name}.",
-        }
-    ]
+    prompts: List[Dict[str, str]] = []
 
     if dt and target:
         prompts.append({
-            "title": f"{target} Trends & Anomalies",
-            "tag": "Anomalies",
-            "prompt": f"Detect anomalies and structural trend in {target} over {dt} with statistical theory.",
+            "title": f"{target} by month",
+            "tag": "Trend",
+            "prompt": f"Show me total {target} by month over {dt}",
         })
-
     if seg and target:
         prompts.append({
-            "title": f"{target} by {seg} (ANOVA)",
-            "tag": "Segments",
-            "prompt": f"Compare {target} across {seg} segments and test statistical significance.",
+            "title": f"Compare by {seg}",
+            "tag": "Segment",
+            "prompt": f"Which {seg} has the highest {target}? Compare all segments.",
         })
-
+    if dt and target:
+        prompts.append({
+            "title": f"Anomalies in {target}",
+            "tag": "Anomaly",
+            "prompt": f"Detect anomalies and spikes in {target} over {dt}",
+        })
     if len(num_cols) >= 2 and target:
         prompts.append({
-            "title": f"Key Drivers of {target}",
+            "title": f"Drivers of {target}",
             "tag": "Drivers",
-            "prompt": f"What features drive {target}? Explain correlation and Random Forest importance theory.",
+            "prompt": f"What factors are most correlated with {target}?",
         })
-
     if ent_col and dt:
         prompts.append({
-            "title": f"{ent_col} Cohort Retention",
-            "tag": "Cohorts",
-            "prompt": f"Evaluate monthly cohort retention for {ent_col} using {dt}.",
+            "title": f"{ent_col} retention",
+            "tag": "Cohort",
+            "prompt": f"Evaluate monthly cohort retention for {ent_col} using {dt}",
         })
-
-    if dt and len(num_cols) >= 2:
-        mv_pair = ", ".join(num_cols[:3])
-        prompts.append({
-            "title": f"Joint Forecast: {mv_pair}",
-            "tag": "Multivariate",
-            "prompt": f"Forecast {mv_pair} together over {dt} and explain the multivariate theory.",
-        })
-    elif dt and target:
+    if dt and target:
         prompts.append({
             "title": f"Forecast {target}",
             "tag": "Forecast",
-            "prompt": f"Forecast {target} for the next 14 periods over {dt}.",
+            "prompt": f"Forecast {target} for the next 14 periods over {dt}",
+        })
+    if not prompts:
+        prompts.append({
+            "title": f"Summarize {entry.name}",
+            "tag": "Overview",
+            "prompt": f"Give me a clear summary of key findings in {entry.name}",
         })
 
     return sanitize_for_json(prompts[:6])
 
 
-def _run_local_data_scientist_agent(entry: DatasetEntry, prompt: str) -> Dict[str, Any]:
-    """Deterministic AI Data Scientist engine: dynamically extracts insights, theory, and charts from active data."""
-    df = entry.df
-    prof = entry.profile
-    roles = prof["roles"]
-    rec = prof["recommended"]
-    q_low = prompt.lower().strip()
-
-    num_cols = roles["numeric"]
-    cat_cols = roles["categorical"]
-    dt_cols = roles["datetime"]
-
-    matched_nums = _match_columns_in_query(q_low, num_cols)
-    matched_cats = _match_columns_in_query(q_low, cat_cols)
-    matched_dts = _match_columns_in_query(q_low, dt_cols)
-
-    target_num = matched_nums[0] if matched_nums else rec.get("target_col")
-    target_cat = matched_cats[0] if matched_cats else rec.get("segment_col")
-    target_dt = matched_dts[0] if matched_dts else rec.get("datetime_col")
-    granularity = _parse_granularity(q_low)
-    horizon = _parse_horizon(q_low, default_h=14)
-
-    # 1. Direct SQL query execution if user passes SELECT ...
-    if q_low.startswith("select ") or q_low.startswith("with ") or "```sql" in q_low:
-        sql_match = re.search(r"```sql\s*(.*?)```", prompt, re.DOTALL | re.IGNORECASE)
-        sql_text = sql_match.group(1).strip() if sql_match else prompt.strip()
-        try:
-            res_df = _try_run_duckdb_sql(df, sql_text)
-            if res_df is not None:
-                chart = _auto_chart_from_dataframe(res_df, title="SQL Query Result")
-                return {
-                    "mode": "sql_execution",
-                    "sql_used": sql_text,
-                    "answer": f"### DuckDB Analytical Query Results\nExecuted SQL against table `data` and retrieved **{len(res_df):,}** rows across `{len(res_df.columns)}` columns.",
-                    "theory": (
-                        "**Analytical Query Theory (Vectorized OLAP Execution):** DuckDB executes relational aggregations "
-                        "using columnar vectorized execution directly over your active in-memory DataFrame (`data`), "
-                        "allowing exact grouping, windowing, and filtering before visual inspection."
-                    ),
-                    "table": res_df.head(30).to_dict(orient="records"),
-                    "chart": chart,
-                    "suggestions": [s["prompt"] for s in generate_dynamic_suggestions(entry)[:3]],
-                }
-        except Exception as exc:
-            return {
-                "mode": "sql_error",
-                "sql_used": sql_text,
-                "answer": f"Could not execute SQL against table `data`: {exc}",
-                "theory": "**SQL Validation Note:** Only read-only `SELECT` / `WITH` queries referencing table `data` are permitted.",
-                "table": None,
-                "chart": None,
-                "suggestions": [s["prompt"] for s in generate_dynamic_suggestions(entry)[:2]],
-            }
-
-    # 2. Anomaly & Trend intent
-    if any(k in q_low for k in ["anomal", "outlier", "spike", "drop", "trend", "over time", "growth"]):
-        if target_dt and target_num and target_num in num_cols:
-            method = "isolation_forest" if "isolation" in q_low else ("iqr_mad" if ("mad" in q_low or "iqr" in q_low) else "zscore")
-            res = compute_trends_and_anomalies(df, target_dt, target_num, granularity=granularity, agg="sum", method=method)
-            s = res["summary"]
-            top_anom_lines = "\n".join(
-                f"- **{a['date'][:10]}**: {a['direction']} to `{a['value']:,.2f}` ({a['deviation_pct']:+.1f}% vs expected `{a['expected']:,.2f}`, score `{a['score']:.2f}`)"
-                for a in res["anomalies"][:5]
-            )
-            answer = (
-                f"### Trend & Anomaly Analysis for `{target_num}` ({granularity})\n"
-                f"- **Direction & Fit**: {s['trend_direction']} (Linear slope `{s['slope']:+.3f}`/period, R² = `{s['r_squared']:.2f}`, Half-over-Half Growth: `{s['half_growth_pct']:+.1f}%`)\n"
-                f"- **Volatility & Bounds**: Mean `{s['mean']:,.2f}`, Std Dev `{s['std']:,.2f}`, Range `[{s['min']:,.2f} .. {s['max']:,.2f}]`\n"
-                f"- **Anomalies Flagged**: **{s['anomaly_count']}** out of `{s['points']}` time buckets using `{method}`\n"
-            )
-            if top_anom_lines:
-                answer += f"\n**Most Significant Anomalies:**\n{top_anom_lines}"
-            theory = (
-                f"**Statistical Theory (Time-Series Trend & `{method}` Anomaly Detection):** "
-                "Time-series behavior is decomposed into a long-term linear trend ($y_t = \\beta_0 + \\beta_1 t$, evaluated via OLS $R^2$ and $p$-value) "
-                "and local expectation via a rolling moving baseline ($\\mu_t, \\sigma_t$). "
-                + (
-                    "Isolation Forest isolates multivariate structural outliers by measuring average path length across random recursive feature partitions."
-                    if method == "isolation_forest"
-                    else "Observations exceeding $\\pm k\\sigma$ from the rolling expectation ($|y_t - \\mu_t| / \\sigma_t > k$) are flagged as statistically significant spikes or structural drops."
-                )
-            )
-            return {
-                "mode": "trend_anomaly",
-                "answer": answer,
-                "theory": theory,
-                "chart": {
-                    "type": "trend_anomaly",
-                    "title": f"{target_num} Trend, Control Band & Anomalies ({granularity})",
-                    "dates": res["dates"],
-                    "values": res["values"],
-                    "rolling_mean": res["rolling_mean"],
-                    "anomalies": res["anomalies"],
-                },
-                "table": res["anomalies"][:10],
-                "suggestions": [
-                    f"What drives {target_num}?",
-                    f"Forecast {target_num} for the next {horizon} periods",
-                    f"Compare {target_num} across {target_cat}" if target_cat else "Summarize dataset",
-                ],
-            }
-
-    # 3. Cohort intent
-    if any(k in q_low for k in ["cohort", "retention", "churn", "ltv"]):
-        ent = rec.get("entity_col")
-        if ent and target_dt:
-            period_code = granularity if granularity in ("D", "W", "M") else "M"
-            res = compute_cohort_evaluation(df, ent, target_dt, target_num if target_num in num_cols else None, period=period_code, metric="retention")
-            s = res["summary"]
-            answer = (
-                f"### Cohort Retention Evaluation (`{ent}` grouped by `{target_dt}`)\n"
-                f"- **Coverage**: `{s['total_entities']:,}` unique `{ent}` across **{s['num_cohorts']}** cohorts\n"
-                f"- **Avg Period-1 Retention**: `{s['avg_period_1_retention']}%`\n"
-                f"- **Best Cohort**: `{s['best_cohort']}` | **Lowest Cohort**: `{s['worst_cohort']}`\n\n"
-                + "\n".join(f"- {ins}" for ins in res["insights"])
-            )
-            theory = (
-                "**Statistical Theory (Cohort Survival & Retention Decay):** "
-                "Entities are partitioned into acquisition cohorts $C_0$ based on their earliest observed timestamp $t_{\\min}(i)$. "
-                "Retention at age $k$ is defined as $R(C_0, k) = |\\text{Active}(C_0, t_0 + k)| / |C_0|$. "
-                "Flattening of the decay curve at higher $k$ indicates strong product-market fit and long-term habitual retention."
-            )
-            return {
-                "mode": "cohort",
-                "answer": answer,
-                "theory": theory,
-                "chart": {
-                    "type": "retention_curve",
-                    "title": f"Average Cohort Retention Curve ({ent})",
-                    "data": res["avg_retention_curve"],
-                },
-                "table": res["avg_retention_curve"],
-                "suggestions": [
-                    f"Compare {target_num} across {target_cat}" if (target_num and target_cat) else "Compare segments",
-                    f"Detect anomalies in {target_num}" if target_num else "Detect anomalies",
-                    f"What drives {target_num}?" if target_num else "Analyze feature drivers",
-                ],
-            }
-
-    # 4. Drivers / Relationships / Correlation intent (check before generic "top " segment queries)
-    if any(k in q_low for k in ["driver", "drive", "correlat", "relation", "impact", "feature", "importan", "why"]):
-        if len(num_cols) >= 2:
-            target = target_num if target_num in num_cols else num_cols[-1]
-            res = compute_relationship_performance(df, target_col=target, method="pearson")
-            drv_lines = "\n".join(
-                f"- **{d['feature']}**: RF Importance `{d['rf_importance']}%`, Mutual Info `{d['mutual_info_pct']}%`, Standardized β `{d['linear_beta']:+.3f}`, Corr `r = {d['correlation']:+.3f}`"
-                for d in res["drivers"][:6]
-            )
-            answer = (
-                f"### Key Drivers & Relationships for `{target}`\n"
-                f"{drv_lines}\n\n"
-                + "\n".join(f"- {ins}" for ins in res["insights"])
-            )
-            theory = (
-                "**Statistical & ML Theory (Pearson $r$, Mutual Information & Random Forest Variance Reduction):** "
-                "Pearson correlation ($r \\in [-1, 1]$) measures strictly linear co-movement, whereas Mutual Information $I(X; Y)$ captures arbitrary nonlinear dependencies in bits/nats. "
-                "Random Forest importance ranks predictors by total impurity (MSE/Gini) reduction across bootstrapped decision trees, complemented by standardized Ridge regression $\\beta$ coefficients for directional impact."
-            )
-            return {
-                "mode": "relationship",
-                "answer": answer,
-                "theory": theory,
-                "chart": {
-                    "type": "bar",
-                    "title": f"Feature Drivers of {target} (RF Importance %)",
-                    "x": [d["feature"] for d in res["drivers"][:10]],
-                    "y": [d["rf_importance"] for d in res["drivers"][:10]],
-                },
-                "table": res["drivers"][:10],
-                "suggestions": [
-                    f"Forecast {', '.join(num_cols[:3])} together" if (target_dt and len(num_cols) >= 2) else "Forecast trends",
-                    f"Detect anomalies in {target}" if target_dt else "Compare segments",
-                ],
-            }
-
-    # 5. Segment comparison intent
-    if any(k in q_low for k in ["segment", "compare", "breakdown", "category", "region", "plan", "group", "pareto", "top "]):
-        if target_cat and target_num and target_num in num_cols:
-            metrics_list = matched_nums[:3] if matched_nums else num_cols[:3]
-            res = compute_segment_comparison(df, target_cat, metrics_list, agg="mean")
-            rows = res["summary_rows"]
-            sig = res["tests"]
-            lines = "\n".join(
-                f"- **{r['segment']}**: mean `{r[f'{target_num}_mean']:,.2f}`, total `{r[f'{target_num}_sum']:,.2f}` (`{r['primary_share_pct']}%` share, n=`{r['count']}`)"
-                for r in rows[:6]
-            )
-            answer = (
-                f"### Segment Comparison: `{target_num}` by `{target_cat}`\n"
-                f"{lines}\n\n"
-                f"- **One-Way ANOVA p-value**: `{sig['anova_p_value']}` ({'Statistically Significant at α = 0.05' if sig['is_significant'] else 'Not statistically significant at α = 0.05'})\n"
-                f"- **Kruskal-Wallis p-value**: `{sig['kruskal_p_value']}`"
-            )
-            theory = (
-                "**Statistical Theory (ANOVA F-Test, Kruskal-Wallis & Pareto Concentration):** "
-                "One-way ANOVA tests the null hypothesis $H_0: \\mu_1 = \\mu_2 = \\dots = \\mu_g$ by comparing between-group variance to within-group variance ($F = MS_{\\text{between}} / MS_{\\text{within}}$). "
-                "When $p < 0.05$, segment differences are unlikely to arise from random sampling noise. "
-                "Kruskal-Wallis provides a non-parametric rank-based check resilient to skewed or heavy-tailed distributions."
-            )
-            return {
-                "mode": "segment",
-                "answer": answer,
-                "theory": theory,
-                "chart": {
-                    "type": "bar",
-                    "title": f"{target_num} (Mean) by {target_cat}",
-                    "x": [r["segment"] for r in rows],
-                    "y": [r[f"{target_num}_mean"] for r in rows],
-                },
-                "table": rows[:10],
-                "suggestions": [
-                    f"What drives {target_num}?",
-                    f"Forecast {target_num} over {target_dt}" if target_dt else "Evaluate cohorts",
-                    f"Detect anomalies in {target_num}" if target_dt else "Summarize dataset",
-                ],
-            }
-
-    # 6. Forecast / Multivariate Forecast intent
-    if any(k in q_low for k in ["forecast", "predict", "future", "projection", "multivariate"]):
-        is_multi = len(matched_nums) >= 2 or "multi" in q_low or "together" in q_low or "all" in q_low
-        if target_dt and len(num_cols) >= 2 and is_multi:
-            vars_to_fc = matched_nums[:4] if len(matched_nums) >= 2 else num_cols[:min(3, len(num_cols))]
-            res = forecast_multivariate(df, target_dt, vars_to_fc, horizon=horizon, freq=granularity, model_type="var")
-            m_lines = "\n".join(
-                f"- **{m['variable']}**: Holdout RMSE `{m['rmse']:,.2f}`, MAE `{m['mae']:,.2f}`"
-                + (f", MAPE `{m['mape']:.1f}%`" if m["mape"] is not None else "")
-                for m in res["metrics"]
-            )
-            answer = (
-                f"### Joint Multivariate Time-Series Forecast (`{', '.join(vars_to_fc)}`, Horizon = {horizon})\n"
-                f"{m_lines}\n\n"
-                + "\n".join(f"- {ins}" for ins in res["insights"])
-            )
-            theory = (
-                "**Multivariate Forecasting Theory (Vector Autoregression & Granger Causality):** "
-                "Unlike univariate models that forecast each KPI in isolation, a multivariate VAR($p$) system models each variable $y_{i,t}$ as a linear function of its own lags AND the cross-lags of all co-evolving variables ($\\mathbf{y}_t = \\mathbf{c} + \\sum_{l=1}^p \\mathbf{A}_l \\mathbf{y}_{t-l} + \\boldsymbol{\\varepsilon}_t$). "
-                "Granger causality F-tests verify whether past values of variable $X$ carry statistically significant predictive power ($p < 0.05$) for future $Y$."
-            )
-            # Build multi-series chart for the Assistant
-            multi_traces = []
-            for v in res["variables"]:
-                s = res["series"][v]
-                hist_vals = s["history_values"][-45:]
-                hist_dates = res["history_dates"][-45:]
-                mean_v = float(np.mean(hist_vals)) if hist_vals else 0.0
-                std_v = float(np.std(hist_vals)) or 1.0
-                multi_traces.append({
-                    "name": f"{v} (Hist Z)",
-                    "dates": hist_dates,
-                    "values": [round((x - mean_v) / std_v, 3) for x in hist_vals],
-                    "dash": "solid",
-                })
-                multi_traces.append({
-                    "name": f"{v} (Forecast Z)",
-                    "dates": res["forecast_dates"],
-                    "values": [round((x - mean_v) / std_v, 3) for x in s["forecast_values"]],
-                    "dash": "dash",
-                })
-            return {
-                "mode": "multivariate_forecast",
-                "answer": answer,
-                "theory": theory,
-                "table": res["forecast_table"][:10],
-                "chart": {
-                    "type": "multi_line",
-                    "title": f"Joint Multivariate Forecast (Z-Normalized: {', '.join(vars_to_fc)})",
-                    "traces": multi_traces,
-                },
-                "suggestions": [
-                    f"What drives {vars_to_fc[0]}?",
-                    f"Detect anomalies in {vars_to_fc[0]}",
-                ],
-            }
-        elif target_dt and target_num and target_num in num_cols:
-            res = forecast_univariate(df, target_dt, target_num, horizon=horizon, freq=granularity, model_type="ensemble")
-            bt = res["backtest"]
-            answer = (
-                f"### {horizon}-Period Forecast for `{target_num}` (Ensemble)\n"
-                f"- **Holdout Backtest**: RMSE `{bt['rmse']:,.2f}`, MAE `{bt['mae']:,.2f}`"
-                + (f", MAPE `{bt['mape']:.1f}%`" if bt["mape"] is not None else "")
-                + f"\n- **Projected Trajectory**: Starts at `{res['forecast']['values'][0]:,.2f}` → End of horizon `{res['forecast']['values'][-1]:,.2f}`"
-            )
-            theory = (
-                "**Time-Series Forecasting Theory (Ensemble Sequence + Tree Modeling & Prediction Intervals):** "
-                "The ensemble averages recurrent sequence learners (LSTM/GRU capturing long-range temporal dependencies) with lagged gradient-boosted/random-forest trees using Fourier calendar harmonics ($\\sin/\\cos$ seasonality). "
-                "Holdout backtesting prevents look-ahead leakage, while prediction intervals widen proportionally to $\\sqrt{h}\\,\\sigma_{\\text{resid}}$ over horizon $h$."
-            )
-            return {
-                "mode": "univariate_forecast",
-                "answer": answer,
-                "theory": theory,
-                "chart": {
-                    "type": "forecast",
-                    "title": f"{target_num} — History & {horizon}-Period Forecast",
-                    "hist_dates": res["history"]["dates"][-60:],
-                    "hist_values": res["history"]["values"][-60:],
-                    "fc_dates": res["forecast"]["dates"],
-                    "fc_values": res["forecast"]["values"],
-                },
-                "table": [
-                    {"date": d[:10], "forecast": round(v, 2), "lower_95": round(l, 2), "upper_95": round(u, 2)}
-                    for d, v, l, u in zip(
-                        res["forecast"]["dates"],
-                        res["forecast"]["values"],
-                        res["forecast"]["lower"],
-                        res["forecast"]["upper"],
-                    )
-                ][:12],
-                "suggestions": [
-                    f"Forecast {', '.join(num_cols[:3])} together" if len(num_cols) >= 2 else "Detect anomalies",
-                    f"What drives {target_num}?",
-                ],
-            }
-
-    # 7. Dynamic Executive Statistical Insight + Chart + Theory for the active dataset
-    kpi_snips = []
-    chart_payload = None
-    for c in prof["column_details"]:
-        if c["role"] == "numeric" and "mean" in c["stats"]:
-            st = c["stats"]
-            cv = (st["std"] / abs(st["mean"]) * 100.0) if abs(st["mean"]) > 1e-9 else 0.0
-            kpi_snips.append(
-                f"- **`{c['name']}`**: mean `{st['mean']:,.2f}`, median `{st['median']:,.2f}`, std `{st['std']:,.2f}` (CV `{cv:.1f}%`, skew `{st['skew']:+.2f}`), range `[{st['min']:,.2f} .. {st['max']:,.2f}]`"
-            )
-
-    # Pick a high-signal default chart for the executive summary
-    if target_dt and target_num and target_num in num_cols:
-        tr = compute_trends_and_anomalies(df, target_dt, target_num, granularity=granularity, agg="sum", method="zscore")
-        chart_payload = {
-            "type": "trend_anomaly",
-            "title": f"{target_num} Overview Trajectory & Anomalies",
-            "dates": tr["dates"],
-            "values": tr["values"],
-            "rolling_mean": tr["rolling_mean"],
-            "anomalies": tr["anomalies"],
-        }
-    elif target_cat and target_num and target_num in num_cols:
-        sg = compute_segment_comparison(df, target_cat, [target_num], agg="mean")
-        chart_payload = {
-            "type": "bar",
-            "title": f"{target_num} (Mean) by {target_cat}",
-            "x": [r["segment"] for r in sg["summary_rows"]],
-            "y": [r[f"{target_num}_mean"] for r in sg["summary_rows"]],
-        }
-    elif target_num and target_num in num_cols:
-        col_meta = next((c for c in prof["column_details"] if c["name"] == target_num), None)
-        if col_meta and col_meta.get("stats", {}).get("histogram"):
-            hist = col_meta["stats"]["histogram"]
-            chart_payload = {
-                "type": "bar",
-                "title": f"Distribution Histogram: {target_num}",
-                "x": [f"{hist['edges'][i]:.1f}-{hist['edges'][i+1]:.1f}" for i in range(len(hist["counts"]))],
-                "y": hist["counts"],
-            }
-
-    summary_lines = [
-        f"### Dynamic Statistical Insights: `{entry.name}`",
-        f"- **Dataset Shape & Quality**: `{prof['rows']:,}` rows × `{prof['columns']}` columns | Quality Score `{prof['quality_score']}/100` (Completeness `{prof['completeness_pct']}%`, Duplicates `{prof['duplicate_rows']}`)",
-        f"- **Feature Taxonomy**: {len(dt_cols)} Datetime, {len(num_cols)} Numeric, {len(cat_cols)} Categorical, {len(roles['id'])} ID",
-    ]
-    if kpi_snips:
-        summary_lines.append("\n**Numeric Distribution Summary:**\n" + "\n".join(kpi_snips[:6]))
-
-    theory = (
-        "**Exploratory Data Analysis (EDA) & Distribution Theory:** "
-        "Comparing the mean against the median reveals distributional skewness ($\\text{Mean} > \\text{Median}$ indicates right-skewness driven by high-value outliers). "
-        "The Coefficient of Variation ($CV = \\sigma / |\\mu|$) normalizes dispersion across metrics of different scales, identifying which KPIs exhibit high volatility vs. stability."
-    )
-
-    return {
-        "mode": "executive_summary",
-        "answer": "\n".join(summary_lines),
-        "theory": theory,
-        "chart": chart_payload,
-        "table": [
-            {
-                "column": c["name"],
-                "role": c["role"],
-                "unique": c["unique_count"],
-                "missing_pct": c["missing_pct"],
-                "mean": round(c["stats"]["mean"], 2) if "mean" in c.get("stats", {}) else None,
-                "std": round(c["stats"]["std"], 2) if "std" in c.get("stats", {}) else None,
-            }
-            for c in prof["column_details"][:12]
-        ],
-        "suggestions": [s["prompt"] for s in generate_dynamic_suggestions(entry)[1:4]],
-    }
-
-
 async def list_ollama_models(base_url: Optional[str] = None) -> Dict[str, Any]:
-    """Dynamically discover all LLM models installed in the local Ollama instance."""
-    clean_url = (base_url or settings.ollama_base_url).strip().rstrip("/")
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(f"{clean_url}/api/tags")
-            resp.raise_for_status()
-            payload = resp.json()
-        models = []
-        for m in payload.get("models", []):
-            details = m.get("details") or {}
-            size_bytes = m.get("size") or 0
-            models.append({
-                "name": m.get("name") or m.get("model"),
-                "family": details.get("family") or "",
-                "parameter_size": details.get("parameter_size") or "",
-                "quantization_level": details.get("quantization_level") or "",
-                "size_gb": round(size_bytes / (1024 ** 3), 2) if size_bytes else None,
+    """Discover all LLM models installed in the local Ollama instance."""
+    primary = (base_url or settings.ollama_base_url).strip().rstrip("/")
+    candidates = [primary]
+    if "127.0.0.1" in primary:
+        candidates.append(primary.replace("127.0.0.1", "localhost"))
+    elif "localhost" in primary:
+        candidates.append(primary.replace("localhost", "127.0.0.1"))
+
+    last_err = ""
+    for clean_url in candidates:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"{clean_url}/api/tags")
+                resp.raise_for_status()
+                payload = resp.json()
+            models = []
+            for m in payload.get("models", []):
+                details = m.get("details") or {}
+                size_bytes = m.get("size") or 0
+                models.append({
+                    "name": m.get("name") or m.get("model"),
+                    "family": details.get("family") or "",
+                    "parameter_size": details.get("parameter_size") or "",
+                    "quantization_level": details.get("quantization_level") or "",
+                    "size_gb": round(size_bytes / (1024 ** 3), 2) if size_bytes else None,
+                })
+            return sanitize_for_json({
+                "available": True,
+                "base_url": clean_url,
+                "models": models,
             })
-        return sanitize_for_json({
-            "available": True,
-            "base_url": clean_url,
-            "models": models,
-        })
-    except Exception as exc:
-        return sanitize_for_json({
-            "available": False,
-            "base_url": clean_url,
-            "models": [],
-            "error": str(exc),
-        })
+        except Exception as exc:
+            last_err = str(exc)
+
+    return sanitize_for_json({
+        "available": False,
+        "base_url": primary,
+        "models": [],
+        "error": last_err,
+    })
 
 
-async def _ollama_plan_sql_if_needed(
+def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    text = raw.strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.MULTILINE).strip()
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", text)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+async def _ollama_plan_analysis(
     ollama_url: str,
     model: str,
     entry: DatasetEntry,
     prompt: str,
-) -> Optional[str]:
-    """Ask local Ollama to generate a safe read-only DuckDB SELECT query for open-ended questions."""
-    schema_desc = _build_dataset_context_summary(entry)
-    sys_sql = (
-        "You are a DuckDB SQL expert. Given the schema for table `data` below, write ONE concise read-only DuckDB "
-        "SELECT query (max 25 rows) that directly computes the metrics needed to answer the user's question.\n"
+    history: Optional[List[Dict[str, str]]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Ask Ollama to produce a structured JSON pandas analysis plan grounded in the actual schema."""
+    ctx = _build_dataset_context(entry)
+    sys_msg = (
+        "You are a senior data scientist query planner. "
+        "Given the dataset schema and user question, return ONLY a valid JSON object specifying how to compute the answer with pandas.\n"
+        "Use ONLY exact column names from the schema below (or null).\n"
+        "JSON schema:\n"
+        "{\n"
+        '  "operation": "timeseries" | "groupby" | "compare_segments" | "correlation" | "distribution" | "anomalies" | "cohort" | "forecast" | "summary" | "direct_qa",\n'
+        '  "date_col": string or null,\n'
+        '  "date_freq": "D" | "W" | "ME" | "QE" | "YE",\n'
+        '  "filter_year": integer or null,\n'
+        '  "group_col": string or null,\n'
+        '  "metric_col": string or null,\n'
+        '  "metric_cols": array of strings,\n'
+        '  "agg": "sum" | "mean" | "median" | "count" | "min" | "max" | "nunique",\n'
+        '  "sort_dir": "desc" | "asc",\n'
+        '  "limit": integer (3 to 30),\n'
+        '  "filter_col": string or null,\n'
+        '  "filter_op": "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "contains" | null,\n'
+        '  "filter_val": string or number or null,\n'
+        '  "chart_type": "area" | "line" | "bar" | "scatter" | "pie" | "none",\n'
+        '  "headline_label": short string (2-4 words),\n'
+        '  "horizon": integer (2 to 60),\n'
+        '  "followups": array of 3 short follow-up question strings\n'
+        "}\n"
         "Rules:\n"
-        "1. Output ONLY raw SQL (no markdown fences, no explanation).\n"
-        "2. Table name MUST be `data`. Quote column names only if needed.\n"
-        "3. Never invent column names; use ONLY columns listed in the schema.\n\n"
-        f"{schema_desc}"
+        "- For questions over time/monthly/weekly/daily/yearly trend -> operation=\"timeseries\", chart_type=\"area\".\n"
+        "- For \"which X had highest/lowest/best/worst\" or \"breakdown by X\" -> operation=\"groupby\", chart_type=\"bar\".\n"
+        "- For anomalies/outliers/spikes/drops -> operation=\"anomalies\".\n"
+        "- For correlations/relationships/drivers -> operation=\"correlation\".\n"
+        "- For cohorts/retention/churn -> operation=\"cohort\".\n"
+        "- For forecast/predict/future -> operation=\"forecast\".\n"
+        "- For distribution/histogram -> operation=\"distribution\".\n"
+        "- For single-fact questions -> operation=\"direct_qa\".\n"
+        "- Output JSON ONLY.\n\n"
+        f"{ctx}"
     )
+
+    msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_msg}]
+    for h in (history or [])[-4:]:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            msgs.append({"role": h["role"], "content": str(h["content"])[:500]})
+    msgs.append({"role": "user", "content": prompt})
+
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=settings.ollama_timeout_sec) as client:
             resp = await client.post(
                 f"{ollama_url}/api/chat",
                 json={
                     "model": model,
-                    "messages": [
-                        {"role": "system", "content": sys_sql},
-                        {"role": "user", "content": prompt},
-                    ],
+                    "messages": msgs,
+                    "format": "json",
                     "stream": False,
                     "options": {"temperature": 0.0},
                 },
             )
             resp.raise_for_status()
             raw = ((resp.json().get("message") or {}).get("content") or "").strip()
-            raw = re.sub(r"^```sql\s*|```$", "", raw, flags=re.IGNORECASE | re.MULTILINE).strip()
-            if raw.lower().startswith("select ") or raw.lower().startswith("with "):
-                return raw
+            plan = _extract_json_obj(raw)
+            return plan, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _apply_safe_filter(df: pd.DataFrame, col: Optional[str], op: Optional[str], val: Any) -> Tuple[pd.DataFrame, Optional[str]]:
+    if not col or not op or val is None or col not in df.columns:
+        return df, None
+    try:
+        s = df[col]
+        if op == "eq":
+            if pd.api.types.is_numeric_dtype(s):
+                out = df[pd.to_numeric(s, errors="coerce") == float(val)]
+            else:
+                out = df[s.astype(str).str.lower() == str(val).strip().lower()]
+        elif op == "neq":
+            if pd.api.types.is_numeric_dtype(s):
+                out = df[pd.to_numeric(s, errors="coerce") != float(val)]
+            else:
+                out = df[s.astype(str).str.lower() != str(val).strip().lower()]
+        elif op == "contains":
+            out = df[s.astype(str).str.contains(str(val), case=False, na=False)]
+        elif op in ("gt", "gte", "lt", "lte"):
+            num_s = pd.to_numeric(s, errors="coerce")
+            num_v = float(val)
+            if op == "gt":
+                out = df[num_s > num_v]
+            elif op == "gte":
+                out = df[num_s >= num_v]
+            elif op == "lt":
+                out = df[num_s < num_v]
+            else:
+                out = df[num_s <= num_v]
+        else:
+            return df, None
+        if len(out) == 0:
+            return df, None
+        return out, f"{col} {op} {val}"
+    except Exception:
+        return df, None
+
+
+def _build_default_followups(entry: DatasetEntry, op: str, metric: Optional[str], group: Optional[str]) -> List[str]:
+    roles = entry.profile["roles"]
+    cats = roles["categorical"]
+    nums = roles["numeric"]
+    dts = roles["datetime"]
+    followups: List[str] = []
+
+    other_cats = [c for c in cats if c != group]
+    if other_cats and metric:
+        followups.append(f"Breakdown by {other_cats[0]}")
+    elif cats and metric and op != "groupby":
+        followups.append(f"Breakdown by {cats[0]}")
+
+    if dts and metric and op != "timeseries":
+        followups.append(f"Show {metric} trend over time")
+    elif dts and op == "timeseries":
+        followups.append("Compare with previous period")
+
+    if len(nums) >= 2 and op != "correlation":
+        followups.append(f"Top drivers of {metric or nums[0]}")
+
+    if dts and metric and op != "anomalies":
+        followups.append(f"Detect anomalies in {metric}")
+
+    return followups[:3]
+
+
+def _execute_analysis_plan(entry: DatasetEntry, prompt: str, plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute a validated Ollama JSON plan purely in pandas/scipy/sklearn — zero DuckDB, zero eval."""
+    df_raw = entry.df
+    prof = entry.profile
+    roles = prof["roles"]
+    rec = prof["recommended"]
+    all_cols = list(df_raw.columns)
+    num_cols = roles["numeric"]
+    cat_cols = roles["categorical"]
+    dt_cols = roles["datetime"]
+
+    op = str(plan.get("operation") or "summary").strip().lower()
+    date_col = _resolve_col(plan.get("date_col"), dt_cols) or _resolve_col(plan.get("date_col"), all_cols) or rec.get("datetime_col")
+    group_col = _resolve_col(plan.get("group_col"), cat_cols) or _resolve_col(plan.get("group_col"), all_cols) or rec.get("segment_col")
+    metric_col = _resolve_col(plan.get("metric_col"), num_cols) or _resolve_col(plan.get("metric_col"), all_cols) or rec.get("target_col")
+    filter_col = _resolve_col(plan.get("filter_col"), all_cols)
+
+    metric_cols: List[str] = []
+    if isinstance(plan.get("metric_cols"), list):
+        for mc in plan["metric_cols"]:
+            r = _resolve_col(mc, num_cols)
+            if r and r not in metric_cols:
+                metric_cols.append(r)
+
+    agg = str(plan.get("agg") or "sum").lower()
+    if agg not in ("sum", "mean", "median", "count", "min", "max", "nunique"):
+        agg = "sum"
+    sort_dir = str(plan.get("sort_dir") or "desc").lower()
+    ascending = sort_dir == "asc"
+    try:
+        limit = max(3, min(30, int(plan.get("limit") or 12)))
+    except Exception:
+        limit = 12
+    try:
+        horizon = max(2, min(60, int(plan.get("horizon") or 14)))
+    except Exception:
+        horizon = 14
+
+    raw_freq = str(plan.get("date_freq") or "ME").upper()
+    freq_map = {"D": "D", "DAILY": "D", "W": "W", "WEEKLY": "W", "M": "ME", "ME": "ME", "MONTHLY": "ME", "Q": "QE", "QE": "QE", "QUARTERLY": "QE", "Y": "YE", "YE": "YE", "YEARLY": "YE"}
+    pd_freq = freq_map.get(raw_freq, "ME")
+    short_freq = {"D": "D", "W": "W", "ME": "M", "QE": "Q", "YE": "Y"}.get(pd_freq, "M")
+
+    chart_type = str(plan.get("chart_type") or "bar").lower()
+    headline_label = str(plan.get("headline_label") or "").strip()
+
+    # Apply safe filter if provided
+    df, applied_filter = _apply_safe_filter(df_raw, filter_col, plan.get("filter_op"), plan.get("filter_val"))
+
+    # Optional year filter on datetime column
+    filter_year = plan.get("filter_year")
+    if filter_year and date_col and date_col in df.columns:
+        try:
+            yr = int(filter_year)
+            dts_tmp = pd.to_datetime(df[date_col], errors="coerce")
+            sub = df[dts_tmp.dt.year == yr]
+            if len(sub) > 0:
+                df = sub
+                applied_filter = f"{applied_filter}, year={yr}" if applied_filter else f"year={yr}"
+        except Exception:
+            pass
+
+    plan_followups = [str(f).strip() for f in (plan.get("followups") or []) if str(f).strip()][:3]
+    followups = plan_followups if len(plan_followups) >= 2 else _build_default_followups(entry, op, metric_col, group_col)
+
+    # ── 1. Time Series ──────────────────────────────────────────────
+    if op == "timeseries" and date_col and metric_col and metric_col in num_cols:
+        work = df[[date_col, metric_col]].copy()
+        work[date_col] = pd.to_datetime(work[date_col], errors="coerce")
+        work[metric_col] = pd.to_numeric(work[metric_col], errors="coerce")
+        work = work.dropna()
+        if not work.empty:
+            grouped = work.set_index(date_col)[metric_col].resample(pd_freq)
+            if agg == "mean":
+                ts = grouped.mean()
+            elif agg == "median":
+                ts = grouped.median()
+            elif agg == "count":
+                ts = grouped.count()
+            elif agg == "min":
+                ts = grouped.min()
+            elif agg == "max":
+                ts = grouped.max()
+            elif agg == "nunique":
+                ts = grouped.nunique()
+            else:
+                ts = grouped.sum()
+            ts = ts.dropna()
+            if pd_freq == "ME":
+                labels = [d.strftime("%b %Y") if ts.index.year.nunique() > 1 else d.strftime("%b") for d in ts.index]
+            elif pd_freq == "QE":
+                labels = [f"Q{((d.month - 1) // 3) + 1} {d.year}" for d in ts.index]
+            elif pd_freq == "YE":
+                labels = [str(d.year) for d in ts.index]
+            else:
+                labels = [d.strftime("%Y-%m-%d") for d in ts.index]
+
+            vals = [round(float(v), 2) for v in ts.values]
+            headline_val = float(ts.sum()) if agg == "sum" else float(ts.mean())
+            delta_pct = None
+            delta_label = None
+            if len(vals) >= 4:
+                half = len(vals) // 2
+                prev_sum = sum(vals[:half])
+                curr_sum = sum(vals[half:])
+                if abs(prev_sum) > 1e-9:
+                    delta_pct = round((curr_sum - prev_sum) / abs(prev_sum) * 100.0, 1)
+                    delta_label = "vs prior half"
+            elif len(vals) >= 2 and abs(vals[0]) > 1e-9:
+                delta_pct = round((vals[-1] - vals[0]) / abs(vals[0]) * 100.0, 1)
+                delta_label = f"vs {labels[0]}"
+
+            kpi_title = headline_label or f"{agg.title()} {metric_col}"
+            table_rows = [{"period": lbl, metric_col: v} for lbl, v in zip(labels, vals)]
+            peak_idx = int(np.argmax(vals)) if vals else 0
+            low_idx = int(np.argmin(vals)) if vals else 0
+            return {
+                "mode": "timeseries",
+                "kpi": {
+                    "label": kpi_title,
+                    "value": round(headline_val, 2),
+                    "formatted": _fmt_number(headline_val, metric_col),
+                    "delta_pct": delta_pct,
+                    "delta_label": delta_label,
+                },
+                "chart": {
+                    "type": "area" if chart_type in ("area", "none") else chart_type,
+                    "title": f"{kpi_title} ({short_freq})",
+                    "x_label": date_col,
+                    "y_label": metric_col,
+                    "x": labels,
+                    "y": vals,
+                },
+                "table": table_rows,
+                "suggestions": followups,
+                "facts": {
+                    "operation": "timeseries",
+                    "metric": metric_col,
+                    "agg": agg,
+                    "granularity": short_freq,
+                    "filter": applied_filter,
+                    "periods": len(vals),
+                    "headline_value": _fmt_number(headline_val, metric_col),
+                    "delta_pct": delta_pct,
+                    "peak": {"period": labels[peak_idx], "value": vals[peak_idx]} if vals else None,
+                    "low": {"period": labels[low_idx], "value": vals[low_idx]} if vals else None,
+                    "series_tail": table_rows[-6:],
+                },
+            }
+
+    # ── 2. Groupby / Segment Comparison / Top-Bottom ────────────────
+    if op in ("groupby", "compare_segments") and group_col and (metric_col or agg == "count"):
+        if agg == "count" or not metric_col or metric_col not in num_cols:
+            g = df.groupby(group_col, dropna=False).size().reset_index(name="count")
+            val_col = "count"
+        else:
+            work = df[[group_col, metric_col]].copy()
+            work[metric_col] = pd.to_numeric(work[metric_col], errors="coerce")
+            work = work.dropna(subset=[metric_col])
+            g = work.groupby(group_col, dropna=False)[metric_col].agg(agg).reset_index()
+            val_col = metric_col
+
+        g = g.sort_values(val_col, ascending=ascending).head(limit)
+        labels = g[group_col].astype(str).tolist()
+        vals = [round(float(v), 2) for v in g[val_col].tolist()]
+        total_v = float(sum(vals)) if agg in ("sum", "count") else float(np.mean(vals)) if vals else 0.0
+        leader_label = labels[0] if labels else "N/A"
+        leader_val = vals[0] if vals else 0.0
+        delta_pct = None
+        delta_label = None
+        if len(vals) >= 2 and abs(vals[-1]) > 1e-9 and vals[0] != vals[-1]:
+            if agg in ("sum", "count") and total_v > 0:
+                delta_pct = round(leader_val / total_v * 100.0, 1)
+                delta_label = f"share ({leader_label})"
+            else:
+                avg_other = float(np.mean(vals[1:]))
+                if abs(avg_other) > 1e-9:
+                    delta_pct = round((leader_val - avg_other) / abs(avg_other) * 100.0, 1)
+                    delta_label = "vs peers avg"
+
+        # Optional ANOVA check
+        anova_p = None
+        if val_col != "count" and len(labels) >= 2:
+            try:
+                groups_data = [
+                    pd.to_numeric(df[df[group_col].astype(str) == lbl][metric_col], errors="coerce").dropna().values
+                    for lbl in labels[:10]
+                ]
+                groups_data = [arr for arr in groups_data if len(arr) >= 2]
+                if len(groups_data) >= 2:
+                    _, p_val = stats.f_oneway(*groups_data)
+                    if not np.isnan(p_val):
+                        anova_p = round(float(p_val), 4)
+            except Exception:
+                pass
+
+        kpi_title = headline_label or (f"Top {group_col}" if not ascending else f"Lowest {group_col}")
+        table_rows = [
+            {group_col: lbl, f"{agg}_{val_col}" if val_col != "count" else "count": v}
+            for lbl, v in zip(labels, vals)
+        ]
+        return {
+            "mode": "groupby",
+            "kpi": {
+                "label": kpi_title,
+                "value": leader_val,
+                "formatted": f"{leader_label} · {_fmt_number(leader_val, val_col)}",
+                "delta_pct": delta_pct,
+                "delta_label": delta_label,
+            },
+            "chart": {
+                "type": chart_type if chart_type in ("bar", "pie", "line") else "bar",
+                "title": f"{val_col} ({agg}) by {group_col}",
+                "x_label": group_col,
+                "y_label": val_col,
+                "x": labels,
+                "y": vals,
+            },
+            "table": table_rows,
+            "suggestions": followups,
+            "facts": {
+                "operation": op,
+                "group_col": group_col,
+                "metric": val_col,
+                "agg": agg,
+                "filter": applied_filter,
+                "sort_dir": sort_dir,
+                "leader": {"name": leader_label, "value": _fmt_number(leader_val, val_col)},
+                "lowest": {"name": labels[-1], "value": _fmt_number(vals[-1], val_col)} if labels else None,
+                "anova_p_value": anova_p,
+                "results": table_rows[:10],
+            },
+        }
+
+    # ── 3. Anomalies ────────────────────────────────────────────────
+    if op == "anomalies" and date_col and metric_col and metric_col in num_cols:
+        res = compute_trends_and_anomalies(df, date_col, metric_col, granularity=short_freq, agg=agg if agg in ("sum", "mean") else "sum", method="zscore")
+        s = res["summary"]
+        anoms = res["anomalies"][:10]
+        return {
+            "mode": "anomalies",
+            "kpi": {
+                "label": headline_label or "Anomalies Detected",
+                "value": s["anomaly_count"],
+                "formatted": f"{s['anomaly_count']} anomalies",
+                "delta_pct": s["half_growth_pct"],
+                "delta_label": "trend growth",
+            },
+            "chart": {
+                "type": "trend_anomaly",
+                "title": f"{metric_col} Trend & Anomalies ({short_freq})",
+                "dates": res["dates"],
+                "values": res["values"],
+                "rolling_mean": res["rolling_mean"],
+                "anomalies": res["anomalies"],
+            },
+            "table": [
+                {"date": a["date"][:10], "value": round(a["value"], 2), "expected": round(a["expected"], 2), "deviation_pct": a["deviation_pct"], "direction": a["direction"]}
+                for a in anoms
+            ],
+            "suggestions": followups,
+            "facts": {
+                "operation": "anomalies",
+                "metric": metric_col,
+                "trend_direction": s["trend_direction"],
+                "anomaly_count": s["anomaly_count"],
+                "points_scanned": s["points"],
+                "top_anomalies": anoms[:5],
+            },
+        }
+
+    # ── 4. Correlation / Drivers ────────────────────────────────────
+    if op == "correlation" and len(num_cols) >= 2:
+        target = metric_col if metric_col in num_cols else num_cols[-1]
+        res = compute_relationship_performance(df, target_col=target, method="pearson")
+        top_drv = res["drivers"][0] if res["drivers"] else None
+        return {
+            "mode": "correlation",
+            "kpi": {
+                "label": headline_label or f"Top Driver of {target}",
+                "value": top_drv["rf_importance"] if top_drv else 0,
+                "formatted": f"{top_drv['feature']} (r={top_drv['correlation']:+.2f})" if top_drv else "N/A",
+                "delta_pct": top_drv["rf_importance"] if top_drv else None,
+                "delta_label": "importance %",
+            },
+            "chart": {
+                "type": "bar",
+                "title": f"Feature Importance Driving {target} (%)",
+                "x_label": "Feature",
+                "y_label": "Importance %",
+                "x": [d["feature"] for d in res["drivers"][:10]],
+                "y": [d["rf_importance"] for d in res["drivers"][:10]],
+            },
+            "table": res["drivers"][:10],
+            "suggestions": followups,
+            "facts": {
+                "operation": "correlation",
+                "target": target,
+                "drivers": res["drivers"][:6],
+                "insights": res["insights"],
+            },
+        }
+
+    # ── 5. Cohort Retention ─────────────────────────────────────────
+    if op == "cohort" and date_col and rec.get("entity_col"):
+        ent = rec["entity_col"]
+        p_code = short_freq if short_freq in ("D", "W", "M") else "M"
+        res = compute_cohort_evaluation(df, ent, date_col, metric_col if metric_col in num_cols else None, period=p_code, metric="retention")
+        s = res["summary"]
+        return {
+            "mode": "cohort",
+            "kpi": {
+                "label": headline_label or "Avg P1 Retention",
+                "value": s["avg_period_1_retention"] or 0,
+                "formatted": f"{s['avg_period_1_retention']}%" if s["avg_period_1_retention"] is not None else "N/A",
+                "delta_pct": None,
+                "delta_label": f"{s['num_cohorts']} cohorts",
+            },
+            "chart": {
+                "type": "retention_curve",
+                "title": f"Average Cohort Retention ({ent})",
+                "data": res["avg_retention_curve"],
+            },
+            "table": res["avg_retention_curve"],
+            "suggestions": followups,
+            "facts": {"operation": "cohort", "summary": s, "insights": res["insights"]},
+        }
+
+    # ── 6. Forecast ─────────────────────────────────────────────────
+    if op == "forecast" and date_col and metric_col and metric_col in num_cols:
+        if len(metric_cols) >= 2:
+            vars_fc = metric_cols[:4]
+            res = forecast_multivariate(df, date_col, vars_fc, horizon=horizon, freq=short_freq, model_type="var")
+            multi_traces = []
+            for v in res["variables"]:
+                s = res["series"][v]
+                hist_vals = s["history_values"][-40:]
+                hist_dates = res["history_dates"][-40:]
+                mv, sv = float(np.mean(hist_vals)) if hist_vals else 0.0, float(np.std(hist_vals)) or 1.0
+                multi_traces.append({"name": f"{v} (Hist Z)", "dates": hist_dates, "values": [round((x - mv) / sv, 3) for x in hist_vals], "dash": "solid"})
+                multi_traces.append({"name": f"{v} (Forecast Z)", "dates": res["forecast_dates"], "values": [round((x - mv) / sv, 3) for x in s["forecast_values"]], "dash": "dash"})
+            return {
+                "mode": "forecast",
+                "kpi": {"label": "Multivariate Horizon", "value": horizon, "formatted": f"{horizon} periods", "delta_pct": None, "delta_label": f"{len(vars_fc)} variables"},
+                "chart": {"type": "multi_line", "title": f"Joint Forecast ({', '.join(vars_fc)})", "traces": multi_traces},
+                "table": res["forecast_table"][:12],
+                "suggestions": followups,
+                "facts": {"operation": "multivariate_forecast", "variables": vars_fc, "metrics": res["metrics"], "insights": res["insights"]},
+            }
+        res = forecast_univariate(df, date_col, metric_col, horizon=horizon, freq=short_freq, model_type="ensemble")
+        fc_vals = res["forecast"]["values"]
+        fc_start = fc_vals[0] if fc_vals else 0
+        fc_end = fc_vals[-1] if fc_vals else 0
+        d_pct = round((fc_end - fc_start) / abs(fc_start) * 100.0, 1) if abs(fc_start) > 1e-9 else None
+        return {
+            "mode": "forecast",
+            "kpi": {
+                "label": headline_label or f"Forecast {metric_col}",
+                "value": round(fc_end, 2),
+                "formatted": _fmt_number(fc_end, metric_col),
+                "delta_pct": d_pct,
+                "delta_label": f"{horizon}p projection",
+            },
+            "chart": {
+                "type": "forecast",
+                "title": f"{metric_col} — {horizon}-Period Forecast",
+                "hist_dates": res["history"]["dates"][-50:],
+                "hist_values": res["history"]["values"][-50:],
+                "fc_dates": res["forecast"]["dates"],
+                "fc_values": fc_vals,
+            },
+            "table": [
+                {"date": d[:10], "forecast": round(v, 2), "lower": round(l, 2), "upper": round(u, 2)}
+                for d, v, l, u in zip(res["forecast"]["dates"], fc_vals, res["forecast"]["lower"], res["forecast"]["upper"])
+            ][:14],
+            "suggestions": followups,
+            "facts": {"operation": "forecast", "metric": metric_col, "horizon": horizon, "backtest": res["backtest"], "start_value": fc_start, "end_value": fc_end},
+        }
+
+    # ── 7. Distribution ─────────────────────────────────────────────
+    if op == "distribution" and metric_col and metric_col in num_cols:
+        vals = pd.to_numeric(df[metric_col], errors="coerce").dropna()
+        counts, edges = np.histogram(vals, bins=min(15, max(5, int(np.sqrt(len(vals))))))
+        labels = [f"{edges[i]:.1f}–{edges[i+1]:.1f}" for i in range(len(counts))]
+        return {
+            "mode": "distribution",
+            "kpi": {
+                "label": headline_label or f"Mean {metric_col}",
+                "value": round(float(vals.mean()), 2),
+                "formatted": _fmt_number(vals.mean(), metric_col),
+                "delta_pct": None,
+                "delta_label": f"median {_fmt_number(vals.median(), metric_col)}",
+            },
+            "chart": {"type": "bar", "title": f"Distribution of {metric_col}", "x_label": "Range", "y_label": "Count", "x": labels, "y": [int(c) for c in counts]},
+            "table": [{"range": l, "count": int(c)} for l, c in zip(labels, counts)],
+            "suggestions": followups,
+            "facts": {"operation": "distribution", "metric": metric_col, "mean": float(vals.mean()), "median": float(vals.median()), "std": float(vals.std()), "min": float(vals.min()), "max": float(vals.max())},
+        }
+
+    # ── 8. Direct QA / Summary ──────────────────────────────────────
+    numeric_facts: Dict[str, Any] = {}
+    for c in num_cols[:6]:
+        s = pd.to_numeric(df[c], errors="coerce").dropna()
+        if len(s) > 0:
+            numeric_facts[c] = {
+                "sum": round(float(s.sum()), 2),
+                "mean": round(float(s.mean()), 2),
+                "median": round(float(s.median()), 2),
+                "min": round(float(s.min()), 2),
+                "max": round(float(s.max()), 2),
+            }
+
+    kpi = None
+    chart = None
+    table_rows = None
+    if metric_col and metric_col in num_cols and op == "direct_qa":
+        s = pd.to_numeric(df[metric_col], errors="coerce").dropna()
+        v = float(getattr(s, agg)()) if agg in ("sum", "mean", "median", "min", "max") else float(len(s))
+        kpi = {"label": headline_label or f"{agg.title()} {metric_col}", "value": round(v, 2), "formatted": _fmt_number(v, metric_col), "delta_pct": None, "delta_label": applied_filter}
+    elif op == "summary":
+        kpi = {"label": "Dataset Rows", "value": int(len(df)), "formatted": f"{len(df):,}", "delta_pct": prof["quality_score"], "delta_label": "quality / 100"}
+        table_rows = [
+            {
+                "column": c["name"],
+                "role": c["role"],
+                "unique": c["unique_count"],
+                "missing_pct": c["missing_pct"],
+                "mean": round(c["stats"]["mean"], 2) if "mean" in c.get("stats", {}) else None,
+            }
+            for c in prof["column_details"][:12]
+        ]
+
+    return {
+        "mode": op,
+        "kpi": kpi,
+        "chart": chart,
+        "table": table_rows,
+        "suggestions": followups,
+        "facts": {
+            "operation": op,
+            "dataset": entry.name,
+            "rows": int(len(df)),
+            "columns": int(len(df.columns)),
+            "quality_score": prof["quality_score"],
+            "filter": applied_filter,
+            "numeric_summary": numeric_facts,
+            "categorical_top": {
+                c["name"]: c["stats"].get("top_values", [])[:5]
+                for c in prof["column_details"]
+                if c["role"] in ("categorical", "boolean")
+            },
+        },
+    }
+
+
+async def _ollama_synthesize_answer(
+    ollama_url: str,
+    model: str,
+    prompt: str,
+    computed: Dict[str, Any],
+    history: Optional[List[Dict[str, str]]] = None,
+) -> Optional[str]:
+    """Use Ollama to write a crisp, natural, grounded response strictly from verified computed facts."""
+    has_chart = bool(computed.get("chart"))
+    style_rule = (
+        "Write 1 crisp, natural lead-in sentence introducing the chart (no markdown headings, no bullet spam, no repeating the entire table)."
+        if has_chart
+        else "Write a direct, concise 1-3 sentence answer highlighting the exact key value(s) in bold."
+    )
+    sys_msg = (
+        "You are Forecast AI, a concise, accurate AI data assistant. "
+        "Answer the user's question using ONLY the verified facts JSON below. Never invent numbers.\n"
+        f"{style_rule}\n\n"
+        f"VERIFIED FACTS:\n{json.dumps(sanitize_for_json(computed.get('facts', {})), indent=2)}"
+    )
+    msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_msg}]
+    for h in (history or [])[-4:]:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            msgs.append({"role": h["role"], "content": str(h["content"])[:500]})
+    msgs.append({"role": "user", "content": prompt})
+
+    try:
+        async with httpx.AsyncClient(timeout=settings.ollama_timeout_sec) as client:
+            resp = await client.post(
+                f"{ollama_url}/api/chat",
+                json={
+                    "model": model,
+                    "messages": msgs,
+                    "stream": False,
+                    "options": {"temperature": 0.15},
+                },
+            )
+            resp.raise_for_status()
+            return ((resp.json().get("message") or {}).get("content") or "").strip() or None
     except Exception:
         return None
-    return None
+
+
+def _factual_lead_in(computed: Dict[str, Any]) -> str:
+    """Concise non-hallucinated fallback sentence if Ollama synthesis times out after planning succeeded."""
+    facts = computed.get("facts") or {}
+    op = facts.get("operation")
+    if op == "timeseries":
+        return f"Here is the {facts.get('agg', 'total')} **{facts.get('metric', '')}** by period ({facts.get('headline_value', '')})."
+    if op in ("groupby", "compare_segments") and facts.get("leader"):
+        l = facts["leader"]
+        return f"**{l['name']}** leads with **{l['value']}** across **{facts.get('group_col', 'segments')}**."
+    if op == "anomalies":
+        return f"Detected **{facts.get('anomaly_count', 0)}** anomalies across **{facts.get('points_scanned', 0)}** periods for **{facts.get('metric', '')}**."
+    if op == "correlation":
+        return f"Here are the strongest drivers correlated with **{facts.get('target', '')}**."
+    if op == "forecast":
+        return f"Here is the **{facts.get('horizon', 14)}-period** forecast for **{facts.get('metric', '')}**."
+    return f"Here is the live analysis computed from **{facts.get('dataset', 'your dataset')}**."
 
 
 async def run_ai_assistant(
@@ -672,108 +876,69 @@ async def run_ai_assistant(
     history: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
-    Ollama-Powered Dynamic AI Data Scientist Copilot:
-    1) Executes verified local statistical/ML/DuckDB computations on the active dataset (with chart + theory).
-    2) For open-ended questions when Ollama is selected, dynamically generates & executes DuckDB SQL to extract custom evidence + chart.
-    3) Uses the selected local Ollama model to synthesize executive insights and statistical theory grounded strictly in verified numbers.
+    Ollama-Only Dynamic AI Assistant (Zero DuckDB, Zero Hardcoded Insights):
+    1) Requires a local Ollama model (auto-discovers if none explicitly passed).
+    2) Ollama plans a safe pandas computation from the active dataset schema.
+    3) Pandas/SciPy/ML executes the plan on real data to produce verified KPIs, charts, and tables.
+    4) Ollama writes a concise natural-language answer strictly grounded in the computed facts.
     """
-    local_res = _run_local_data_scientist_agent(entry, prompt)
-
     cfg = llm_config or {}
-    provider = (cfg.get("provider") or "builtin").strip().lower()
-    model = (cfg.get("model") or "").strip()
     ollama_url = (cfg.get("base_url") or settings.ollama_base_url).strip().rstrip("/")
+    model = (cfg.get("model") or "").strip()
 
-    if provider == "ollama" and model:
-        # If local intent fell back to generic executive_summary on a specific analytical question,
-        # let Ollama write a custom DuckDB SQL query to extract exact evidence & build a chart!
-        q_low = prompt.lower()
-        is_generic_summary_request = any(w in q_low for w in ["summar", "overview", "profile", "describe dataset"])
-        if local_res.get("mode") == "executive_summary" and not is_generic_summary_request:
-            generated_sql = await _ollama_plan_sql_if_needed(ollama_url, model, entry, prompt)
-            if generated_sql:
-                try:
-                    sql_df = _try_run_duckdb_sql(entry.df, generated_sql)
-                    if sql_df is not None and not sql_df.empty:
-                        local_res["mode"] = "ollama_sql_insight"
-                        local_res["sql_used"] = generated_sql
-                        local_res["table"] = sql_df.head(25).to_dict(orient="records")
-                        auto_chart = _auto_chart_from_dataframe(sql_df, title=f"Analytical View: {prompt[:48]}")
-                        if auto_chart:
-                            local_res["chart"] = auto_chart
-                        local_res["answer"] = (
-                            f"### Custom Analytical Query Output\n"
-                            f"Executed DuckDB SQL (`{generated_sql}`) returning **{len(sql_df)}** rows."
-                        )
-                except Exception:
-                    pass
+    if not model:
+        discovered = await list_ollama_models(ollama_url)
+        if not discovered.get("available") or not discovered.get("models"):
+            return sanitize_for_json({
+                "mode": "ollama_unavailable",
+                "answer": (
+                    "**Ollama is required for the dynamic AI Assistant.**\n\n"
+                    f"Could not detect a running Ollama model at `{ollama_url}`. "
+                    "Start Ollama locally (e.g. `ollama serve` and `ollama pull gemma3:1b`), then click the refresh icon next to the model selector."
+                ),
+                "kpi": None,
+                "chart": None,
+                "table": None,
+                "suggestions": [],
+                "llm_error": True,
+            })
+        model = discovered["models"][0]["name"]
 
-        local_res["computed_summary"] = local_res["answer"]
-        context_str = _build_dataset_context_summary(entry)
-        table_snippet = ""
-        if local_res.get("table"):
-            table_snippet = f"\n\n=== COMPUTED DATA TABLE ===\n{json.dumps(sanitize_for_json(local_res['table'][:8]), indent=2)}"
+    plan, plan_err = await _ollama_plan_analysis(ollama_url, model, entry, prompt, history=history)
+    if plan_err or not plan:
+        return sanitize_for_json({
+            "mode": "ollama_error",
+            "answer": (
+                f"Could not get a valid response from Ollama model **`{model}`** at `{ollama_url}`.\n\n"
+                f"Error: `{plan_err or 'Empty structured plan returned'}`"
+            ),
+            "kpi": None,
+            "chart": None,
+            "table": None,
+            "suggestions": [],
+            "llm_error": True,
+            "llm_model": model,
+        })
 
-        system_msg = (
-            "You are Forecast AI's Principal AI Data Scientist. "
-            "Respond strictly in valid JSON with exactly two string keys: \"insight\" and \"theory\".\n"
-            "- \"insight\": Markdown bullets summarizing concrete numerical findings from the verified data below (never invent numbers).\n"
-            "- \"theory\": 2-4 crisp sentences explaining the statistical/ML theory behind this analysis and how to interpret the chart.\n\n"
-            f"=== DATASET SCHEMA ===\n{context_str}\n\n"
-            f"=== VERIFIED ANALYTICAL COMPUTATION ===\n{local_res['answer']}"
-            f"{table_snippet}"
-        )
+    computed = _execute_analysis_plan(entry, prompt, plan)
+    answer = await _ollama_synthesize_answer(ollama_url, model, prompt, computed, history=history)
+    llm_warning = None
+    if not answer:
+        answer = _factual_lead_in(computed)
+        llm_warning = f"Ollama ({model}) timed out during phrasing; showing verified computed summary."
 
-        prior_msgs: List[Dict[str, str]] = []
-        for h in (history or [])[-4:]:
-            role = h.get("role", "")
-            content = h.get("content", "")
-            if role in ("user", "assistant") and content:
-                prior_msgs.append({"role": role, "content": content[:1200]})
-
-        try:
-            async with httpx.AsyncClient(timeout=settings.ollama_timeout_sec) as client:
-                resp = await client.post(
-                    f"{ollama_url}/api/chat",
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system_msg},
-                            *prior_msgs,
-                            {"role": "user", "content": prompt},
-                        ],
-                        "stream": False,
-                        "options": {"temperature": 0.2},
-                    },
-                )
-                resp.raise_for_status()
-                raw_text = ((resp.json().get("message") or {}).get("content") or "").strip()
-
-                if raw_text:
-                    parsed_json = None
-                    json_match = re.search(r"\{[\s\S]*\}", raw_text)
-                    if json_match:
-                        try:
-                            parsed_json = json.loads(json_match.group(0))
-                        except Exception:
-                            parsed_json = None
-
-                    if isinstance(parsed_json, dict) and parsed_json.get("insight"):
-                        local_res["answer"] = str(parsed_json["insight"]).strip()
-                        if parsed_json.get("theory"):
-                            local_res["theory"] = str(parsed_json["theory"]).strip()
-                    else:
-                        local_res["answer"] = raw_text
-
-                    local_res["llm_enhanced"] = True
-                    local_res["llm_provider"] = "ollama"
-                    local_res["llm_model"] = model
-        except Exception as exc:
-            local_res["llm_warning"] = f"Ollama synthesis unavailable ({exc}); showing verified statistical engine output."
-    else:
-        local_res["computed_summary"] = local_res["answer"]
-
-    return sanitize_for_json(local_res)
+    return sanitize_for_json({
+        "mode": computed["mode"],
+        "answer": answer,
+        "kpi": computed.get("kpi"),
+        "chart": computed.get("chart"),
+        "table": computed.get("table"),
+        "suggestions": computed.get("suggestions", []),
+        "llm_enhanced": True,
+        "llm_provider": "ollama",
+        "llm_model": model,
+        "llm_warning": llm_warning,
+    })
 
 
 def generate_ai_executive_brief(entry: DatasetEntry) -> Dict[str, Any]:
@@ -788,15 +953,15 @@ def generate_ai_executive_brief(entry: DatasetEntry) -> Dict[str, Any]:
     seg_col = rec.get("segment_col")
     num_cols = roles["numeric"]
 
-    findings: List[Dict[str, str]] = []
-
-    findings.append({
-        "category": "Data Readiness",
-        "headline": f"Quality Score {prof['quality_score']}/100 ({prof['completeness_pct']}% complete)",
-        "detail": f"Detected {len(num_cols)} numeric KPIs, {len(roles['categorical'])} segment dimensions, and {len(roles['datetime'])} time columns across {prof['rows']:,} records.",
-        "action_tab": "overview",
-        "action_label": "Inspect Schema",
-    })
+    findings: List[Dict[str, str]] = [
+        {
+            "category": "Data Readiness",
+            "headline": f"Quality Score {prof['quality_score']}/100 ({prof['completeness_pct']}% complete)",
+            "detail": f"Detected {len(num_cols)} numeric KPIs, {len(roles['categorical'])} segment dimensions, and {len(roles['datetime'])} time columns across {prof['rows']:,} records.",
+            "action_tab": "overview",
+            "action_label": "Inspect Schema",
+        }
+    ]
 
     if dt_col and target_col and target_col in num_cols:
         try:

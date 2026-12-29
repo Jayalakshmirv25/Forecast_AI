@@ -1,21 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
   Bot,
-  Check,
-  Copy,
-  Cpu,
+  CheckCheck,
+  Download,
   RefreshCw,
   RotateCcw,
   Send,
-  Sparkles,
-  Terminal,
+  Table2,
+  BarChart3,
+  TrendingUp,
+  TrendingDown,
   User,
-  ChevronDown,
-  ChevronUp,
+  AlertCircle,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ActiveDatasetPayload, AssistantResponse, DynamicSuggestion, OllamaModelInfo } from '../types';
+import type {
+  ActiveDatasetPayload,
+  AssistantResponse,
+  DynamicSuggestion,
+  OllamaModelInfo,
+} from '../types';
 import { ErrorAlert, MarkdownText } from './UI';
 import { PlotlyChart } from './PlotlyChart';
 
@@ -24,26 +28,41 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  prompt?: string;
   response?: AssistantResponse;
 }
 
-const CHART_PALETTE = ['#2563EB', '#0D9488', '#7C3AED', '#D97706', '#E11D48'];
+const CHART_PALETTE = ['#4F46E5', '#2563EB', '#0D9488', '#7C3AED', '#D97706', '#E11D48'];
+
+function downloadCsv(rows: Record<string, any>[], filename: string) {
+  if (!rows || rows.length === 0) return;
+  const cols = Object.keys(rows[0]);
+  const esc = (v: any) => {
+    const s = String(v ?? '');
+    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const csv = [cols.join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dataset }) => {
-  const profile = dataset.profile!;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [dynamicPrompts, setDynamicPrompts] = useState<DynamicSuggestion[]>([]);
   const [input, setInput] = useState('');
-  const [queryMode, setQueryMode] = useState<'ai' | 'sql'>('ai');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
+  const [tableViewIds, setTableViewIds] = useState<Record<string, boolean>>({});
 
-  // Local System Ollama Model Discovery (Ollama-only + Built-in Analytical Engine fallback)
+  // Ollama-only local model discovery
   const [ollamaOnline, setOllamaOnline] = useState(false);
   const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>([]);
-  const [selectedModel, setSelectedModel] = useState<string>('__builtin__');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [loadingModels, setLoadingModels] = useState(false);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
@@ -53,18 +72,19 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
     try {
       const res = await api.getOllamaModels();
       setOllamaOnline(res.available);
-      setOllamaModels(res.models || []);
-      if (res.available && res.models.length > 0) {
-        if (autoSelect || (selectedModel !== '__builtin__' && !res.models.some((m) => m.name === selectedModel))) {
-          setSelectedModel(res.models[0].name);
+      const list = res.models || [];
+      setOllamaModels(list);
+      if (res.available && list.length > 0) {
+        if (autoSelect || !selectedModel || !list.some((m) => m.name === selectedModel)) {
+          setSelectedModel(list[0].name);
         }
       } else {
-        setSelectedModel('__builtin__');
+        setSelectedModel('');
       }
     } catch {
       setOllamaOnline(false);
       setOllamaModels([]);
-      setSelectedModel('__builtin__');
+      setSelectedModel('');
     } finally {
       setLoadingModels(false);
     }
@@ -108,16 +128,11 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
     setMessages((prev) => [...prev, userMsg]);
     setLoading(true);
 
-    const llmConfig =
-      selectedModel && selectedModel !== '__builtin__'
-        ? { provider: 'ollama', model: selectedModel }
-        : { provider: 'builtin' };
-
     try {
       const res = await api.askAssistant({
         dataset_id: dataset.dataset_id || undefined,
         prompt: trimmed,
-        llm_config: llmConfig,
+        llm_config: { provider: 'ollama', model: selectedModel },
         history: nextHistory.slice(-4),
       });
       setMessages((prev) => [
@@ -127,33 +142,39 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
           role: 'assistant',
           text: res.answer,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          prompt: trimmed,
           response: res,
         },
       ]);
     } catch (e: any) {
-      setError(e.message);
+      setError(e.message || 'Failed to reach AI Assistant');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleCopy = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1800);
-  };
-
-  const renderInlineChart = (chart: any) => {
+  const renderChart = (chart: any) => {
     if (!chart) return null;
-    if (chart.type === 'bar') {
+    if (chart.type === 'area') {
       return (
         <PlotlyChart
-          height={280}
-          data={[{ type: 'bar', x: chart.x, y: chart.y, marker: { color: '#2563EB' } }]}
+          height={230}
+          data={[
+            {
+              type: 'scatter',
+              mode: 'lines+markers',
+              x: chart.x,
+              y: chart.y,
+              line: { color: '#4361EE', width: 2.2, shape: 'spline' },
+              marker: { color: '#4361EE', size: 6 },
+              fill: 'tozeroy',
+              fillcolor: 'rgba(67, 97, 238, 0.10)',
+            },
+          ]}
           layout={{
-            title: { text: chart.title, font: { size: 12 } },
-            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
-            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
+            margin: { l: 42, r: 16, t: 10, b: 32 },
+            xaxis: { showgrid: false },
+            yaxis: { gridcolor: '#F1F5F9' },
           }}
         />
       );
@@ -161,349 +182,428 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
     if (chart.type === 'line') {
       return (
         <PlotlyChart
-          height={280}
-          data={[{ type: 'scatter', mode: 'lines+markers', x: chart.x, y: chart.y, line: { color: '#2563EB', width: 2.5 } }]}
+          height={230}
+          data={[
+            {
+              type: 'scatter',
+              mode: 'lines+markers',
+              x: chart.x,
+              y: chart.y,
+              line: { color: '#4361EE', width: 2.2 },
+              marker: { color: '#4361EE', size: 6 },
+            },
+          ]}
           layout={{
-            title: { text: chart.title, font: { size: 12 } },
-            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
-            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
+            margin: { l: 42, r: 16, t: 10, b: 32 },
+            xaxis: { showgrid: false },
+            yaxis: { gridcolor: '#F1F5F9' },
           }}
+        />
+      );
+    }
+    if (chart.type === 'bar') {
+      return (
+        <PlotlyChart
+          height={230}
+          data={[
+            {
+              type: 'bar',
+              x: chart.x,
+              y: chart.y,
+              marker: {
+                color: (chart.x || []).map((_: any, i: number) => CHART_PALETTE[i % CHART_PALETTE.length]),
+                borderRadius: 6,
+              },
+            },
+          ]}
+          layout={{
+            margin: { l: 42, r: 16, t: 10, b: 42 },
+            xaxis: { showgrid: false },
+            yaxis: { gridcolor: '#F1F5F9' },
+          }}
+        />
+      );
+    }
+    if (chart.type === 'pie') {
+      return (
+        <PlotlyChart
+          height={240}
+          data={[
+            {
+              type: 'pie',
+              labels: chart.x,
+              values: chart.y,
+              hole: 0.56,
+              marker: { colors: CHART_PALETTE },
+            },
+          ]}
+          layout={{ margin: { l: 10, r: 10, t: 10, b: 10 } }}
         />
       );
     }
     if (chart.type === 'scatter') {
       return (
         <PlotlyChart
-          height={280}
-          data={[{ type: 'scatter', mode: 'markers', x: chart.x, y: chart.y, marker: { color: '#0D9488', size: 7, opacity: 0.78 } }]}
-          layout={{
-            title: { text: chart.title, font: { size: 12 } },
-            xaxis: chart.x_label ? { title: chart.x_label } : undefined,
-            yaxis: chart.y_label ? { title: chart.y_label } : undefined,
-          }}
-        />
-      );
-    }
-    if (chart.type === 'multi_line' && Array.isArray(chart.traces)) {
-      return (
-        <PlotlyChart
-          height={300}
-          data={chart.traces.map((t: any, idx: number) => ({
-            type: 'scatter',
-            mode: t.dash === 'dash' ? 'lines+markers' : 'lines',
-            name: t.name,
-            x: t.dates,
-            y: t.values,
-            line: {
-              color: CHART_PALETTE[Math.floor(idx / 2) % CHART_PALETTE.length],
-              width: 2.2,
-              dash: t.dash === 'dash' ? 'dash' : 'solid',
-            },
-            marker: { size: 4 },
-          }))}
-          layout={{ title: { text: chart.title, font: { size: 12 } }, yaxis: { title: 'Standardized Z-Score' } }}
-        />
-      );
-    }
-    if (chart.type === 'retention_curve') {
-      return (
-        <PlotlyChart
-          height={280}
+          height={230}
           data={[
             {
               type: 'scatter',
-              mode: 'lines+markers',
-              x: chart.data.map((d: any) => `P${d.period}`),
-              y: chart.data.map((d: any) => d.avg_retention_pct),
-              line: { color: '#0D9488', width: 2.5 },
-              fill: 'tozeroy',
-              fillcolor: 'rgba(13, 148, 136, 0.1)',
+              mode: 'markers',
+              x: chart.x,
+              y: chart.y,
+              marker: { color: '#4361EE', size: 7, opacity: 0.8 },
             },
           ]}
-          layout={{ title: { text: chart.title, font: { size: 12 } }, yaxis: { title: 'Retention %', range: [0, 105] } }}
+          layout={{
+            margin: { l: 46, r: 16, t: 10, b: 38 },
+            xaxis: { title: chart.x_label },
+            yaxis: { title: chart.y_label, gridcolor: '#F1F5F9' },
+          }}
         />
       );
     }
     if (chart.type === 'trend_anomaly') {
       return (
         <PlotlyChart
-          height={290}
+          height={240}
           data={[
-            { type: 'scatter', mode: 'lines', name: 'Actual', x: chart.dates, y: chart.values, line: { color: '#2563EB' } },
-            { type: 'scatter', mode: 'lines', name: 'Baseline', x: chart.dates, y: chart.rolling_mean, line: { color: '#64748B', dash: 'dot' } },
+            { type: 'scatter', mode: 'lines', name: 'Actual', x: chart.dates, y: chart.values, line: { color: '#4361EE', width: 2 }, fill: 'tozeroy', fillcolor: 'rgba(67,97,238,0.08)' },
+            { type: 'scatter', mode: 'lines', name: 'Baseline', x: chart.dates, y: chart.rolling_mean, line: { color: '#94A3B8', dash: 'dot' } },
             {
               type: 'scatter',
               mode: 'markers',
-              name: 'Anomalies',
-              x: chart.anomalies.map((a: any) => a.date),
-              y: chart.anomalies.map((a: any) => a.value),
-              marker: { color: '#E11D48', size: 9, symbol: 'diamond' },
+              name: 'Anomaly',
+              x: (chart.anomalies || []).map((a: any) => a.date),
+              y: (chart.anomalies || []).map((a: any) => a.value),
+              marker: { color: '#E11D48', size: 8, symbol: 'diamond' },
             },
           ]}
-          layout={{ title: { text: chart.title, font: { size: 12 } } }}
+          layout={{ margin: { l: 42, r: 16, t: 10, b: 32 }, yaxis: { gridcolor: '#F1F5F9' } }}
+        />
+      );
+    }
+    if (chart.type === 'retention_curve') {
+      return (
+        <PlotlyChart
+          height={230}
+          data={[
+            {
+              type: 'scatter',
+              mode: 'lines+markers',
+              x: (chart.data || []).map((d: any) => `P${d.period}`),
+              y: (chart.data || []).map((d: any) => d.avg_retention_pct),
+              line: { color: '#0D9488', width: 2.3 },
+              fill: 'tozeroy',
+              fillcolor: 'rgba(13,148,136,0.1)',
+            },
+          ]}
+          layout={{ margin: { l: 42, r: 16, t: 10, b: 32 }, yaxis: { title: '%', range: [0, 105] } }}
         />
       );
     }
     if (chart.type === 'forecast') {
       return (
         <PlotlyChart
-          height={290}
+          height={240}
           data={[
-            { type: 'scatter', mode: 'lines', name: 'History', x: chart.hist_dates, y: chart.hist_values, line: { color: '#2563EB' } },
-            { type: 'scatter', mode: 'lines+markers', name: 'Forecast', x: chart.fc_dates, y: chart.fc_values, line: { color: '#059669', width: 2.5 } },
+            { type: 'scatter', mode: 'lines', name: 'History', x: chart.hist_dates, y: chart.hist_values, line: { color: '#4361EE', width: 2 } },
+            { type: 'scatter', mode: 'lines+markers', name: 'Forecast', x: chart.fc_dates, y: chart.fc_values, line: { color: '#059669', width: 2.3 } },
           ]}
-          layout={{ title: { text: chart.title, font: { size: 12 } } }}
+          layout={{ margin: { l: 42, r: 16, t: 10, b: 32 }, yaxis: { gridcolor: '#F1F5F9' } }}
+        />
+      );
+    }
+    if (chart.type === 'multi_line' && Array.isArray(chart.traces)) {
+      return (
+        <PlotlyChart
+          height={240}
+          data={chart.traces.map((t: any, i: number) => ({
+            type: 'scatter',
+            mode: t.dash === 'dash' ? 'lines+markers' : 'lines',
+            name: t.name,
+            x: t.dates,
+            y: t.values,
+            line: { color: CHART_PALETTE[Math.floor(i / 2) % CHART_PALETTE.length], width: 2, dash: t.dash === 'dash' ? 'dash' : 'solid' },
+            marker: { size: 4 },
+          }))}
+          layout={{ margin: { l: 42, r: 16, t: 10, b: 32 }, yaxis: { gridcolor: '#F1F5F9' } }}
         />
       );
     }
     return null;
   };
 
-  const activeEngineLabel =
-    selectedModel !== '__builtin__' ? `Ollama · ${selectedModel}` : 'Built-in Statistical AI';
+  const renderTable = (rows: Record<string, any>[]) => {
+    if (!rows || rows.length === 0) return null;
+    const cols = Object.keys(rows[0]).slice(0, 8);
+    return (
+      <div className="max-h-60 overflow-auto rounded-lg border border-slate-100">
+        <table className="w-full text-left text-xs">
+          <thead className="sticky top-0 bg-slate-50 text-slate-500">
+            <tr>
+              {cols.map((c) => (
+                <th key={c} className="whitespace-nowrap px-3 py-2 font-semibold">
+                  {c}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 bg-white">
+            {rows.slice(0, 20).map((r, i) => (
+              <tr key={i} className="hover:bg-slate-50/80">
+                {cols.map((c) => (
+                  <td key={c} className="tabular-nums whitespace-nowrap px-3 py-2 text-slate-700">
+                    {typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : String(r[c] ?? '—')}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
 
   return (
-    <div className="enterprise-card flex h-[calc(100vh-145px)] min-h-[620px] flex-col overflow-hidden rounded-2xl">
-      {/* Clean Executive Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-6 py-3.5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-teal-500 text-white shadow-xs">
-            <Bot className="h-4.5 w-4.5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-slate-900">Forecast AI Copilot</h2>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
-                  selectedModel !== '__builtin__'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                    : 'border-blue-200 bg-blue-50 text-blue-700'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    selectedModel !== '__builtin__' ? 'bg-emerald-500' : 'bg-blue-600'
-                  }`}
-                />
-                {activeEngineLabel}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500">
-              Connected to <span className="font-semibold text-slate-700">{dataset.name}</span> ({profile.rows.toLocaleString()} rows × {profile.columns} cols)
-            </p>
+    <div className="flex h-[calc(100vh-140px)] min-h-[620px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
+      {/* Minimal Header matching reference */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+        <div>
+          <h2 className="font-display text-lg font-bold tracking-tight text-slate-900">AI Assistant</h2>
+          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                ollamaOnline && selectedModel ? 'bg-emerald-500' : 'bg-amber-400'
+              }`}
+            />
+            <span>
+              {loadingModels
+                ? 'Checking local Ollama models...'
+                : ollamaOnline && selectedModel
+                ? `Your data, just a question away · Ollama (${selectedModel})`
+                : 'Start local Ollama to enable dynamic AI answers'}
+            </span>
           </div>
         </div>
 
-        <button
-          onClick={() => {
-            setMessages([]);
-            setError(null);
-          }}
-          disabled={messages.length === 0}
-          className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          New Chat
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              setMessages([]);
+              setError(null);
+              setTableViewIds({});
+            }}
+            disabled={messages.length === 0}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-40"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            New Chat
+          </button>
+        </div>
       </div>
 
-      {/* Main Chat Stream */}
-      <div className="flex-1 space-y-5 overflow-y-auto bg-[#FAFBFD] px-6 py-5">
+      {/* Conversational Thread */}
+      <div className="flex-1 space-y-6 overflow-y-auto bg-[#FCFDFF] px-6 py-6">
         {messages.length === 0 ? (
-          <div className="mx-auto max-w-3xl py-6">
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-blue-600">
-                <Sparkles className="h-4 w-4" />
-                <span>Dynamic AI Insight &amp; Theory Engine</span>
-              </div>
-              <h3 className="mt-2 font-display text-lg font-bold text-slate-900">
-                Ask for insights on {dataset.name}
-              </h3>
-              <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                Every question dynamically extracts verified statistics from your dataset, renders an interactive chart, and explains the underlying statistical/ML theory
-                {selectedModel !== '__builtin__' ? ` using local Ollama (${selectedModel})` : ''}.
-              </p>
+          <div className="mx-auto flex h-full max-w-2xl flex-col items-center justify-center text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
+              <Bot className="h-6 w-6" />
+            </div>
+            <h3 className="mt-4 font-display text-lg font-bold text-slate-900">
+              Ask anything about {dataset.name}
+            </h3>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
+              Powered directly by your local Ollama model and live computations on your active dataset — charts, KPIs, and answers update dynamically.
+            </p>
 
-              <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                {dynamicPrompts.map((sp) => (
-                  <button
-                    key={sp.title}
-                    onClick={() => sendPrompt(sp.prompt)}
-                    className="group rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-left transition hover:border-blue-400 hover:bg-blue-50/40"
-                  >
-                    <span className="inline-block rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-bold uppercase text-blue-700">
-                      {sp.tag}
-                    </span>
-                    <div className="mt-1.5 text-xs font-bold text-slate-800 group-hover:text-blue-700">{sp.title}</div>
-                    <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">{sp.prompt}</div>
-                  </button>
-                ))}
+            {loadingModels ? (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600" />
+                <span>Detecting local Ollama models...</span>
               </div>
+            ) : !ollamaOnline ? (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-800">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>Ollama was not detected on localhost:11434. Start it, then click refresh below.</span>
+              </div>
+            ) : null}
+
+            <div className="mt-6 flex flex-wrap justify-center gap-2">
+              {dynamicPrompts.map((p) => (
+                <button
+                  key={p.title}
+                  onClick={() => sendPrompt(p.prompt)}
+                  disabled={loading}
+                  className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700"
+                >
+                  {p.title}
+                </button>
+              ))}
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-4xl space-y-5">
-            {messages.map((m) => (
-              <div key={m.id} className={`flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                {m.role === 'assistant' && (
-                  <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-600">
-                    <Bot className="h-4 w-4" />
-                  </div>
-                )}
+          <div className="mx-auto max-w-4xl space-y-6">
+            {messages.map((m) => {
+              const showTable = Boolean(tableViewIds[m.id]);
+              const resp = m.response;
+              const hasChart = Boolean(resp?.chart);
+              const hasTable = Boolean(resp?.table && resp.table.length > 0);
+              const kpi = resp?.kpi;
 
+              return (
                 <div
-                  className={`max-w-[88%] rounded-2xl px-4 py-3.5 text-sm ${
-                    m.role === 'user'
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'w-full border border-slate-200 bg-white text-slate-800 shadow-2xs'
-                  }`}
+                  key={m.id}
+                  className={`flex items-start gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   {m.role === 'assistant' && (
-                    <div className="mb-2 flex items-center justify-between gap-2 border-b border-slate-100 pb-2 text-[11px]">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-800">
-                          {m.response?.llm_enhanced
-                            ? `Ollama · ${m.response.llm_model}`
-                            : 'Forecast AI Engine'}
-                        </span>
-                        <span className="text-slate-400">· {m.timestamp}</span>
-                      </div>
-                      <button
-                        onClick={() => handleCopy(m.id, m.text)}
-                        className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                        title="Copy answer"
-                      >
-                        {copiedId === m.id ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-                        <span>{copiedId === m.id ? 'Copied' : 'Copy'}</span>
-                      </button>
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs">
+                      <Bot className="h-4.5 w-4.5" />
                     </div>
                   )}
 
                   {m.role === 'user' ? (
-                    <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
+                    <div className="flex max-w-[78%] items-end gap-2 rounded-2xl rounded-tr-sm bg-[#EEF2FA] px-4 py-3 text-sm text-slate-800">
+                      <span className="whitespace-pre-wrap leading-relaxed">{m.text}</span>
+                      <span className="flex shrink-0 items-center gap-1 self-end text-[10px] text-slate-400">
+                        {m.timestamp}
+                        <CheckCheck className="h-3 w-3 text-blue-500" />
+                      </span>
+                    </div>
                   ) : (
-                    <MarkdownText content={m.text} />
-                  )}
+                    <div
+                      className={`rounded-2xl border bg-white p-4 text-sm text-slate-800 shadow-2xs ${
+                        resp?.llm_error ? 'border-amber-200 bg-amber-50/40' : 'border-slate-200/90'
+                      } ${hasChart || hasTable ? 'w-full max-w-2xl' : 'max-w-xl'}`}
+                    >
+                      <MarkdownText content={m.text} />
 
-                  {m.response?.llm_warning && (
-                    <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                      {m.response.llm_warning}
-                    </div>
-                  )}
+                      {resp?.llm_warning && (
+                        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+                          {resp.llm_warning}
+                        </div>
+                      )}
 
-                  {/* Statistical / Data Science Theory Card */}
-                  {m.response?.theory && (
-                    <div className="mt-3 rounded-xl border border-indigo-200/80 bg-indigo-50/60 p-3.5 text-xs leading-relaxed text-slate-700">
-                      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-indigo-700">
-                        <BookOpen className="h-3.5 w-3.5" />
-                        <span>Theory &amp; Methodology</span>
-                      </div>
-                      <MarkdownText content={m.response.theory} />
-                    </div>
-                  )}
+                      {/* Embedded KPI + Chart / Table Card matching reference */}
+                      {(hasChart || hasTable) && (
+                        <div className="mt-3.5 rounded-xl border border-slate-200/80 bg-white p-4">
+                          {(kpi || hasTable) && (
+                            <div className="mb-3 flex items-start justify-between gap-2">
+                              <div>
+                                {kpi && (
+                                  <>
+                                    <div className="text-[11px] font-medium text-slate-500">{kpi.label}</div>
+                                    <div className="mt-0.5 font-display text-xl font-bold tracking-tight text-slate-900">
+                                      {kpi.formatted}
+                                    </div>
+                                    {kpi.delta_pct !== null && kpi.delta_pct !== undefined && (
+                                      <div
+                                        className={`mt-0.5 inline-flex items-center gap-1 text-[11px] font-semibold ${
+                                          kpi.delta_pct >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                                        }`}
+                                      >
+                                        {kpi.delta_pct >= 0 ? (
+                                          <TrendingUp className="h-3 w-3" />
+                                        ) : (
+                                          <TrendingDown className="h-3 w-3" />
+                                        )}
+                                        <span>
+                                          {kpi.delta_pct >= 0 ? '+' : ''}
+                                          {kpi.delta_pct}% {kpi.delta_label || ''}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </div>
 
-                  {/* Generated / Executed SQL Badge */}
-                  {m.response?.sql_used && (
-                    <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-700">
-                      <span className="mr-2 font-bold text-blue-700">SQL:</span>
-                      {m.response.sql_used}
-                    </div>
-                  )}
+                              {hasTable && (
+                                <button
+                                  type="button"
+                                  onClick={() => downloadCsv(resp!.table!, `${dataset.name}_insight.csv`)}
+                                  title="Download data as CSV"
+                                  className="rounded-lg border border-slate-200 p-1.5 text-slate-500 transition hover:bg-slate-50 hover:text-slate-800"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
 
-                  {m.response?.llm_enhanced && m.response.computed_summary && (
-                    <div className="mt-2.5">
-                      <button
-                        onClick={() =>
-                          setExpandedEvidence((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                      >
-                        <Cpu className="h-3 w-3 text-blue-600" />
-                        Verified Statistical Evidence
-                        {expandedEvidence[m.id] ? (
-                          <ChevronUp className="h-3 w-3" />
-                        ) : (
-                          <ChevronDown className="h-3 w-3" />
-                        )}
-                      </button>
-                      {expandedEvidence[m.id] && (
-                        <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-                          <MarkdownText content={m.response.computed_summary} />
+                          {showTable && hasTable
+                            ? renderTable(resp!.table!)
+                            : hasChart
+                            ? renderChart(resp!.chart)
+                            : hasTable
+                            ? renderTable(resp!.table!)
+                            : null}
+
+                          {/* Action Chips Row */}
+                          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                            {(resp?.suggestions || []).map((s) => (
+                              <button
+                                key={s}
+                                type="button"
+                                onClick={() => sendPrompt(s)}
+                                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700"
+                              >
+                                {s}
+                              </button>
+                            ))}
+
+                            {hasChart && hasTable && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTableViewIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                              >
+                                {showTable ? (
+                                  <>
+                                    <BarChart3 className="h-3.5 w-3.5" />
+                                    Show as chart
+                                  </>
+                                ) : (
+                                  <>
+                                    <Table2 className="h-3.5 w-3.5" />
+                                    Show as table
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            {m.prompt && (
+                              <button
+                                type="button"
+                                onClick={() => sendPrompt(m.prompt!)}
+                                title="Regenerate answer"
+                                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 transition hover:bg-slate-50 hover:text-slate-800"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
                   )}
 
-                  {m.response?.chart && (
-                    <div className="mt-3 rounded-xl border border-slate-200 bg-white p-2">
-                      {renderInlineChart(m.response.chart)}
-                    </div>
-                  )}
-
-                  {m.response?.table && m.response.table.length > 0 && (
-                    <div className="mt-3 max-h-56 overflow-auto rounded-xl border border-slate-200">
-                      <table className="w-full text-left text-xs">
-                        <thead className="sticky top-0 bg-slate-100 text-slate-600">
-                          <tr>
-                            {Object.keys(m.response.table[0])
-                              .slice(0, 8)
-                              .map((k) => (
-                                <th key={k} className="whitespace-nowrap px-2.5 py-1.5 font-semibold">
-                                  {k}
-                                </th>
-                              ))}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 bg-white">
-                          {m.response.table.slice(0, 12).map((row, rIdx) => (
-                            <tr key={rIdx} className="hover:bg-slate-50">
-                              {Object.keys(m.response!.table![0])
-                                .slice(0, 8)
-                                .map((k) => (
-                                  <td key={k} className="tabular-nums whitespace-nowrap px-2.5 py-1.5 text-slate-700">
-                                    {typeof row[k] === 'object' && row[k] !== null
-                                      ? JSON.stringify(row[k])
-                                      : String(row[k] ?? '')}
-                                  </td>
-                                ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {m.response?.suggestions && m.response.suggestions.length > 0 && (
-                    <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-2.5">
-                      {m.response.suggestions.map((s) => (
-                        <button
-                          key={s}
-                          onClick={() => sendPrompt(s)}
-                          className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
-                        >
-                          {s}
-                        </button>
-                      ))}
+                  {m.role === 'user' && (
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-slate-50 text-slate-500">
+                      <User className="h-4 w-4" />
                     </div>
                   )}
                 </div>
-
-                {m.role === 'user' && (
-                  <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-200 text-slate-700">
-                    <User className="h-4 w-4" />
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
 
             {loading && (
-              <div className="flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-600">
-                  <Bot className="h-4 w-4 animate-pulse" />
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white">
+                  <Bot className="h-4.5 w-4.5 animate-pulse" />
                 </div>
-                <div className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-medium text-slate-600 shadow-2xs">
-                  Extracting insights, generating chart &amp; theory
-                  {selectedModel !== '__builtin__' ? ` via Ollama (${selectedModel})` : ''}...
+                <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs font-medium text-slate-500 shadow-2xs">
+                  Analyzing {dataset.name} with {selectedModel || 'Ollama'}...
                 </div>
               </div>
             )}
@@ -512,105 +612,66 @@ export const AssistantView: React.FC<{ dataset: ActiveDatasetPayload }> = ({ dat
         )}
       </div>
 
-      {/* Bottom Prompt Composer with Ollama Model Selector next to Ask AI */}
-      <div className="border-t border-slate-200 bg-white px-6 py-4">
+      {/* Clean Bottom Input Bar with Ollama Model Selector */}
+      <div className="border-t border-slate-100 bg-white px-6 py-4">
         <ErrorAlert message={error} />
-        <div className="mx-auto max-w-4xl">
-          <div className="mb-2 flex items-center justify-between text-[11px]">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setQueryMode('ai')}
-                className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
-                  queryMode === 'ai' ? 'bg-blue-50 text-blue-700' : 'text-slate-500 hover:bg-slate-100'
-                }`}
-              >
-                <Sparkles className="h-3 w-3" />
-                Ask AI
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setQueryMode('sql');
-                  if (!input.trim().toLowerCase().startsWith('select')) {
-                    setInput('SELECT * FROM data LIMIT 15');
-                  }
-                }}
-                className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
-                  queryMode === 'sql' ? 'bg-blue-50 text-blue-700' : 'text-slate-500 hover:bg-slate-100'
-                }`}
-              >
-                <Terminal className="h-3 w-3" />
-                DuckDB SQL
-              </button>
-            </div>
-            <span className="hidden text-slate-400 sm:inline">Enter to send · Ollama local LLM</span>
-          </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            sendPrompt(input);
+          }}
+          className="mx-auto flex max-w-4xl items-center gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 pl-4 shadow-xs transition focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-100"
+        >
+          <input
+            type="text"
+            placeholder="Ask anything about your data..."
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            className="min-w-0 flex-1 bg-transparent py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400"
+          />
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              sendPrompt(input);
-            }}
-            className="flex flex-wrap items-center gap-2"
-          >
-            <input
-              type="text"
-              placeholder={
-                queryMode === 'sql'
-                  ? 'Write DuckDB SQL against table `data`...'
-                  : `Ask for insights, theory & charts on ${dataset.name}...`
-              }
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              className={`min-w-[240px] flex-1 rounded-xl border border-slate-300 bg-slate-50/70 px-4 py-2.5 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white focus:ring-2 focus:ring-blue-600/15 ${
-                queryMode === 'sql' ? 'font-mono text-xs' : ''
+          <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                ollamaOnline && ollamaModels.length > 0 ? 'bg-emerald-500' : 'bg-slate-300'
               }`}
             />
-
-            {/* Ollama Model Selector right next to Ask AI button */}
-            <div className="flex items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5">
-              <Cpu className={`h-3.5 w-3.5 shrink-0 ${ollamaOnline ? 'text-emerald-600' : 'text-slate-400'}`} />
-              <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                title="Select system Ollama LLM model"
-                className="bg-transparent py-1 text-xs font-semibold text-slate-800 outline-none"
-              >
-                {ollamaModels.length > 0 ? (
-                  ollamaModels.map((m) => (
-                    <option key={m.name} value={m.name}>
-                      Ollama: {m.name} {m.parameter_size ? `(${m.parameter_size})` : ''}
-                    </option>
-                  ))
-                ) : (
-                  <option value="__builtin__" disabled>
-                    Ollama: No local models
-                  </option>
-                )}
-                <option value="__builtin__">Built-in AI Engine</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => discoverOllama(false)}
-                disabled={loadingModels}
-                title="Refresh local Ollama models"
-                className="rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
-              >
-                <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading || !input.trim()}
-              className="flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 disabled:opacity-50"
+            <select
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              title="Select local Ollama model"
+              className="max-w-[160px] truncate bg-transparent text-xs font-semibold text-slate-700 outline-none"
             >
-              <Send className="h-4 w-4" />
-              Ask AI
+              {ollamaModels.length > 0 ? (
+                ollamaModels.map((m) => (
+                  <option key={m.name} value={m.name}>
+                    {m.name}
+                  </option>
+                ))
+              ) : (
+                <option value="">No Ollama model</option>
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={() => discoverOllama(true)}
+              disabled={loadingModels}
+              title="Refresh Ollama models"
+              className="rounded p-0.5 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
             </button>
-          </form>
-        </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading || !input.trim()}
+            title="Send question"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs transition hover:opacity-95 disabled:opacity-45"
+          >
+            <Send className="h-4 w-4" />
+          </button>
+        </form>
       </div>
     </div>
   );

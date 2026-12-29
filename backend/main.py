@@ -20,6 +20,12 @@ from backend.services.analytics import (
     compute_segment_comparison,
     compute_trends_and_anomalies,
 )
+from backend.services.cohort_engine import evaluate_dynamic_cohorts, inspect_cohort_schema
+from backend.services.segment_relationship_engine import (
+    evaluate_segment_relationship,
+    inspect_segment_relationship_schema,
+)
+from backend.services.trend_anomaly_engine import evaluate_trend_and_anomalies, inspect_trend_schema
 from backend.services.assistant import (
     generate_ai_executive_brief,
     generate_dynamic_suggestions,
@@ -74,7 +80,7 @@ class DBQueryRequest(BaseModel):
     table_name: Optional[str] = None
     sql_query: Optional[str] = None
     dataset_name: Optional[str] = None
-    limit: Optional[int] = 100
+    limit: Optional[int] = None
 
 
 class CohortRequest(BaseModel):
@@ -86,6 +92,26 @@ class CohortRequest(BaseModel):
     metric: str = "retention"
 
 
+class DynamicCohortRequest(BaseModel):
+    dataset_id: Optional[str] = None
+    date_col: Optional[str] = None
+    entity_col: Optional[str] = None
+    cohort_col: str
+    dimension_col: Optional[str] = None
+    value_col: Optional[str] = None
+    status_col: Optional[str] = None
+    positive_value: Optional[str] = None
+    period: str = "W"
+    lsl: Optional[float] = None
+    usl: Optional[float] = None
+    lsl_col: Optional[str] = None
+    usl_col: Optional[str] = None
+    unit_col: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    deduplicate: bool = False
+    drilldown_cohort: Optional[str] = None
+
+
 class TrendAnomalyRequest(BaseModel):
     dataset_id: Optional[str] = None
     date_col: str
@@ -95,6 +121,29 @@ class TrendAnomalyRequest(BaseModel):
     method: str = "zscore"
     sensitivity: float = 2.5
     rolling_window: int = 7
+
+
+class DynamicTrendRequest(BaseModel):
+    dataset_id: Optional[str] = None
+    date_col: str
+    metric: str
+    granularity: str = "W"
+    agg: str = "mean"
+    algorithm: str = "isolation_forest"
+    sensitivity_pct: float = 95.0
+    rolling_window: int = 5
+    decomposition_mode: str = "additive"
+    category_col: Optional[str] = None
+    secondary_col: Optional[str] = None
+    entity_col: Optional[str] = None
+    status_col: Optional[str] = None
+    positive_value: Optional[str] = None
+    unit_col: Optional[str] = None
+    date_preset: str = "all"
+    date_start: Optional[str] = None
+    date_end: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    deduplicate: bool = False
 
 
 class SegmentRequest(BaseModel):
@@ -112,6 +161,30 @@ class RelationshipRequest(BaseModel):
     x_col: Optional[str] = None
     y_col: Optional[str] = None
     color_col: Optional[str] = None
+
+
+class UnifiedSegmentRelationshipRequest(BaseModel):
+    dataset_id: Optional[str] = None
+    segment_col: str
+    metric_col: Optional[str] = None
+    secondary_col: Optional[str] = None
+    date_col: Optional[str] = None
+    entity_col: Optional[str] = None
+    status_col: Optional[str] = None
+    positive_value: Optional[str] = None
+    unit_col: Optional[str] = None
+    agg: str = "mean"
+    view_metric_mode: str = "auto"
+    corr_method: str = "pearson"
+    x_col: Optional[str] = None
+    y_col: Optional[str] = None
+    granularity: str = "W"
+    date_preset: str = "all"
+    date_start: Optional[str] = None
+    date_end: Optional[str] = None
+    filters: Optional[Dict[str, Any]] = None
+    deduplicate: bool = False
+    drilldown_segment: Optional[str] = None
 
 
 class TrainMLRequest(BaseModel):
@@ -287,6 +360,42 @@ def api_cohort(req: CohortRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/analytics/cohort/inspect")
+def api_cohort_inspect(dataset_id: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(dataset_id)
+        return inspect_cohort_schema(entry.df, entry.profile)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/analytics/cohort/evaluate")
+def api_cohort_evaluate(req: DynamicCohortRequest) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(req.dataset_id)
+        return evaluate_dynamic_cohorts(
+            entry.df,
+            date_col=req.date_col,
+            entity_col=req.entity_col,
+            cohort_col=req.cohort_col,
+            dimension_col=req.dimension_col,
+            value_col=req.value_col,
+            status_col=req.status_col,
+            positive_value=req.positive_value,
+            period=req.period,
+            lsl=req.lsl,
+            usl=req.usl,
+            lsl_col=req.lsl_col,
+            usl_col=req.usl_col,
+            unit_col=req.unit_col,
+            filters=req.filters,
+            deduplicate=req.deduplicate,
+            drilldown_cohort=req.drilldown_cohort,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/analytics/trends-anomalies")
 def api_trends_anomalies(req: TrendAnomalyRequest) -> Dict[str, Any]:
     try:
@@ -300,6 +409,45 @@ def api_trends_anomalies(req: TrendAnomalyRequest) -> Dict[str, Any]:
             method=req.method,
             sensitivity=req.sensitivity,
             rolling_window=req.rolling_window,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/analytics/trends/inspect")
+def api_trends_inspect(dataset_id: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(dataset_id)
+        return inspect_trend_schema(entry.df, entry.profile)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/analytics/trends/evaluate")
+def api_trends_evaluate(req: DynamicTrendRequest) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(req.dataset_id)
+        return evaluate_trend_and_anomalies(
+            entry.df,
+            date_col=req.date_col,
+            metric=req.metric,
+            granularity=req.granularity,
+            agg=req.agg,
+            algorithm=req.algorithm,
+            sensitivity_pct=req.sensitivity_pct,
+            rolling_window=req.rolling_window,
+            decomposition_mode=req.decomposition_mode,
+            category_col=req.category_col,
+            secondary_col=req.secondary_col,
+            entity_col=req.entity_col,
+            status_col=req.status_col,
+            positive_value=req.positive_value,
+            unit_col=req.unit_col,
+            date_preset=req.date_preset,
+            date_start=req.date_start,
+            date_end=req.date_end,
+            filters=req.filters,
+            deduplicate=req.deduplicate,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -331,6 +479,46 @@ def api_relationships(req: RelationshipRequest) -> Dict[str, Any]:
             x_col=req.x_col,
             y_col=req.y_col,
             color_col=req.color_col,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/analytics/segment-relationship/inspect")
+def api_seg_rel_inspect(dataset_id: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(dataset_id)
+        return inspect_segment_relationship_schema(entry.df, entry.profile)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/analytics/segment-relationship/evaluate")
+def api_seg_rel_evaluate(req: UnifiedSegmentRelationshipRequest) -> Dict[str, Any]:
+    try:
+        entry = store.get_dataset(req.dataset_id)
+        return evaluate_segment_relationship(
+            entry.df,
+            segment_col=req.segment_col,
+            metric_col=req.metric_col,
+            secondary_col=req.secondary_col,
+            date_col=req.date_col,
+            entity_col=req.entity_col,
+            status_col=req.status_col,
+            positive_value=req.positive_value,
+            unit_col=req.unit_col,
+            agg=req.agg,
+            view_metric_mode=req.view_metric_mode,
+            corr_method=req.corr_method,
+            x_col=req.x_col,
+            y_col=req.y_col,
+            granularity=req.granularity,
+            date_preset=req.date_preset,
+            date_start=req.date_start,
+            date_end=req.date_end,
+            filters=req.filters,
+            deduplicate=req.deduplicate,
+            drilldown_segment=req.drilldown_segment,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

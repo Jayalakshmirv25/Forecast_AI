@@ -2,14 +2,20 @@ import type {
   ActiveDatasetPayload,
   AssistantResponse,
   CohortResult,
+  CohortSchemaInspect,
   DBConnectionConfig,
   DBTableInfo,
   DatasetSummary,
+  DynamicCohortResult,
+  DynamicTrendResult,
   MultivariateForecastResult,
   RelationshipResult,
+  SegmentRelationshipSchemaInspect,
   SegmentResult,
   TrainMLResult,
   TrendAnomalyResult,
+  TrendSchemaInspect,
+  UnifiedSegmentRelationshipResult,
   UnivariateForecastResult,
 } from './types';
 
@@ -91,6 +97,35 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  inspectCohortSchema: (datasetId?: string) =>
+    requestJson<CohortSchemaInspect>(
+      `/api/analytics/cohort/inspect${datasetId ? `?dataset_id=${encodeURIComponent(datasetId)}` : ''}`
+    ),
+
+  evaluateDynamicCohort: (payload: {
+    dataset_id?: string;
+    date_col?: string | null;
+    entity_col?: string | null;
+    cohort_col: string;
+    dimension_col?: string | null;
+    value_col?: string | null;
+    status_col?: string | null;
+    positive_value?: string | null;
+    period: string;
+    lsl?: number | null;
+    usl?: number | null;
+    lsl_col?: string | null;
+    usl_col?: string | null;
+    unit_col?: string | null;
+    filters?: Record<string, any>;
+    deduplicate?: boolean;
+    drilldown_cohort?: string | null;
+  }) =>
+    requestJson<DynamicCohortResult>('/api/analytics/cohort/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   computeCohort: (payload: {
     dataset_id?: string;
     entity_col: string;
@@ -100,6 +135,38 @@ export const api = {
     metric: string;
   }) =>
     requestJson<CohortResult>('/api/analytics/cohort', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  inspectTrendSchema: (datasetId?: string) =>
+    requestJson<TrendSchemaInspect>(
+      `/api/analytics/trends/inspect${datasetId ? `?dataset_id=${encodeURIComponent(datasetId)}` : ''}`
+    ),
+
+  evaluateDynamicTrends: (payload: {
+    dataset_id?: string;
+    date_col: string;
+    metric: string;
+    granularity: string;
+    agg: string;
+    algorithm: string;
+    sensitivity_pct: number;
+    rolling_window: number;
+    decomposition_mode: string;
+    category_col?: string | null;
+    secondary_col?: string | null;
+    entity_col?: string | null;
+    status_col?: string | null;
+    positive_value?: string | null;
+    unit_col?: string | null;
+    date_preset?: string;
+    date_start?: string | null;
+    date_end?: string | null;
+    filters?: Record<string, any>;
+    deduplicate?: boolean;
+  }) =>
+    requestJson<DynamicTrendResult>('/api/analytics/trends/evaluate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -115,6 +182,39 @@ export const api = {
     rolling_window: number;
   }) =>
     requestJson<TrendAnomalyResult>('/api/analytics/trends-anomalies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  inspectSegmentRelationshipSchema: (datasetId?: string) =>
+    requestJson<SegmentRelationshipSchemaInspect>(
+      `/api/analytics/segment-relationship/inspect${datasetId ? `?dataset_id=${encodeURIComponent(datasetId)}` : ''}`
+    ),
+
+  evaluateSegmentRelationship: (payload: {
+    dataset_id?: string;
+    segment_col: string;
+    metric_col?: string | null;
+    secondary_col?: string | null;
+    date_col?: string | null;
+    entity_col?: string | null;
+    status_col?: string | null;
+    positive_value?: string | null;
+    unit_col?: string | null;
+    agg?: string;
+    view_metric_mode?: string;
+    corr_method?: string;
+    x_col?: string | null;
+    y_col?: string | null;
+    granularity?: string;
+    date_preset?: string;
+    date_start?: string | null;
+    date_end?: string | null;
+    filters?: Record<string, any>;
+    deduplicate?: boolean;
+    drilldown_segment?: string | null;
+  }) =>
+    requestJson<UnifiedSegmentRelationshipResult>('/api/analytics/segment-relationship/evaluate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
